@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "TBSProductivity"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 REPO = "tinhdo-maker/TBS-Productivity"
 WMS_URL = "https://wms.ssc.shopee.vn"
 WMS_API = f"{WMS_URL}/api/v2/apps"
@@ -263,6 +263,14 @@ class LocalStore:
                     hour_key TEXT NOT NULL,
                     PRIMARY KEY (warehouse, hour_key)
                 );
+                CREATE TABLE IF NOT EXISTS hourly_fetches (
+                    warehouse TEXT NOT NULL,
+                    hour_start TEXT NOT NULL,
+                    fetched_at TEXT NOT NULL,
+                    row_count INTEGER NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (warehouse, hour_start)
+                );
                 """
             )
 
@@ -275,6 +283,7 @@ class LocalStore:
         self,
         rows: Iterable[OperationRow],
         replace_empty_hours: Iterable[tuple[str, datetime]] = (),
+        task_id: str = "",
     ) -> tuple[int, set[str]]:
         grouped: dict[tuple[str, datetime], list[OperationRow]] = defaultdict(list)
         for row in rows:
@@ -292,7 +301,32 @@ class LocalStore:
                         for r in values
                     ],
                 )
+                db.execute(
+                    "INSERT OR REPLACE INTO hourly_fetches(warehouse,hour_start,fetched_at,row_count,task_id) VALUES(?,?,?,?,?)",
+                    (warehouse, hour_key, datetime.now().isoformat(timespec="seconds"), len(values), task_id),
+                )
         return len(all_hours), {warehouse for warehouse, _ in all_hours}
+
+    def has_hour(self, warehouse: str, hour: datetime) -> bool:
+        hour_key = _hour_start(hour).isoformat(timespec="seconds")
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM hourly_fetches WHERE warehouse=? AND hour_start=? "
+                "UNION SELECT 1 FROM operation_rows WHERE warehouse=? AND hour_start=? LIMIT 1",
+                (warehouse, hour_key, warehouse, hour_key),
+            ).fetchone()
+        return row is not None
+
+    def loaded_hours(self, warehouse: str, day: date) -> list[datetime]:
+        start = datetime.combine(day, dt_time.min).isoformat(timespec="seconds")
+        end = (datetime.combine(day, dt_time.min) + timedelta(days=1)).isoformat(timespec="seconds")
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT hour_start FROM hourly_fetches WHERE warehouse=? AND hour_start>=? AND hour_start<? "
+                "UNION SELECT hour_start FROM operation_rows WHERE warehouse=? AND hour_start>=? AND hour_start<?",
+                (warehouse, start, end, warehouse, start, end),
+            ).fetchall()
+        return sorted({datetime.fromisoformat(row[0]) for row in rows}, reverse=True)
 
     def metrics(
         self,
@@ -349,7 +383,7 @@ class LocalStore:
 
 class WmsWorker(QThread):
     status = Signal(str)
-    warehouse_seen = Signal(str)
+    session_changed = Signal(str, bool)
     job_done = Signal(str, object)
 
     def __init__(self) -> None:
@@ -376,15 +410,16 @@ class WmsWorker(QThread):
                 page = context.pages[0] if context.pages else context.new_page()
                 page.goto(f"{WMS_URL}/v2/reportcenter/reportcenter", wait_until="domcontentloaded", timeout=60_000)
                 self.status.emit("Chrome WMS đang mở. Đăng nhập/chọn kho trong cửa sổ đó.")
-                last_whs = ""
+                last_session: tuple[str, bool] | None = None
                 while not self.stop_flag.is_set():
                     try:
-                        for cookie in context.cookies():
-                            if cookie["name"] == "wms_setting_whs_v2" and cookie["value"]:
-                                if cookie["value"] != last_whs:
-                                    last_whs = cookie["value"]
-                                    self.warehouse_seen.emit(last_whs)
-                                break
+                        cookies = context.cookies(WMS_URL)
+                        current_whs = next((c["value"] for c in cookies if c["name"] == "wms_setting_whs_v2"), "")
+                        has_session = any(c["name"] == "wms_user_skey" and c["value"] for c in cookies)
+                        session = (current_whs, bool(current_whs and has_session))
+                        if session != last_session:
+                            last_session = session
+                            self.session_changed.emit(*session)
                         try:
                             request_id, kind, payload = self.jobs.get(timeout=1.5)
                         except queue.Empty:
@@ -593,6 +628,9 @@ class MainWindow(QMainWindow):
         self.worker: WmsWorker | None = None
         self.pending: dict[str, Callable[[dict], None]] = {}
         self.fetching = False
+        self.backfill_queue: list[datetime] = []
+        self.backfill_warehouse = ""
+        self.backfill_active = False
         self.setWindowTitle("Putter Trouble Shoot Productivity")
         self.resize(1460, 850)
         icon_path = Path(__file__).resolve().parent / "assets" / "tbs-productivity.ico"
@@ -700,6 +738,11 @@ class MainWindow(QMainWindow):
         self.day.setCalendarPopup(True)
         self.day.dateChanged.connect(self.refresh_hourly)
         row.addWidget(self.day)
+        row.addWidget(QLabel("Khung giờ"))
+        self.hour_filter = QComboBox()
+        self.hour_filter.addItem("Tất cả giờ có dữ liệu", None)
+        self.hour_filter.currentIndexChanged.connect(self.refresh_hourly)
+        row.addWidget(self.hour_filter)
         row.addStretch(1)
         self.watch_hint = QLabel("Mặc định: tất cả operator")
         self.watch_hint.setObjectName("hint")
@@ -717,6 +760,7 @@ class MainWindow(QMainWindow):
         self.hour_table.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
         self.hour_table.horizontalHeader().setDefaultSectionSize(84)
         self.hour_table.setColumnWidth(0, 270)
+        self.hour_table.cellClicked.connect(self._copy_email_from_cell)
         layout.addWidget(self.hour_table, 1)
 
     def _build_search_tab(self) -> None:
@@ -752,21 +796,18 @@ class MainWindow(QMainWindow):
         self.search_summary.setObjectName("card")
         self.search_summary.setWordWrap(True)
         layout.addWidget(self.search_summary)
-        layout.addWidget(QLabel("Tổng hợp theo Putter"))
-        self.summary_table = QTableWidget()
-        self.summary_table.setColumnCount(4)
-        self.summary_table.setHorizontalHeaderLabels(["Putter", "Items", "Thời gian đo được", "Productivity (Items/giờ)"])
-        self.summary_table.verticalHeader().setVisible(False)
-        self.summary_table.horizontalHeader().setStretchLastSection(True)
-        self.summary_table.setMaximumHeight(220)
-        layout.addWidget(self.summary_table)
-        layout.addWidget(QLabel("Chi tiết từng khung giờ"))
-        self.detail_table = QTableWidget()
-        self.detail_table.setColumnCount(5)
-        self.detail_table.setHorizontalHeaderLabels(["Putter", "Khung giờ", "Items", "Thời gian đo được", "Productivity (Items/giờ)"])
-        self.detail_table.verticalHeader().setVisible(False)
-        self.detail_table.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.detail_table, 1)
+        layout.addWidget(QLabel("Putter · tổng giai đoạn và từng khung giờ"))
+        self.results_table = QTableWidget()
+        self.results_table.setColumnCount(5)
+        self.results_table.setHorizontalHeaderLabels(["Putter · bấm để copy", "Phạm vi", "Items", "Thời gian đo", "Productivity (Items/giờ)"])
+        self.results_table.verticalHeader().setVisible(False)
+        self.results_table.verticalHeader().setDefaultSectionSize(38)
+        self.results_table.horizontalHeader().setStretchLastSection(True)
+        self.results_table.setVerticalScrollMode(QTableWidget.ScrollPerPixel)
+        self.results_table.setMinimumHeight(240)
+        self.results_table.setMaximumHeight(255)
+        self.results_table.cellClicked.connect(self._copy_email_from_cell)
+        layout.addWidget(self.results_table, 1)
 
     @staticmethod
     def _stylesheet() -> str:
@@ -782,6 +823,7 @@ class MainWindow(QMainWindow):
         QPushButton { background:#192743; color:#E9EFF9; border:1px solid #2A3D5A; border-radius:6px; padding:8px 12px; }
         QPushButton:hover { border-color:#F49A32; }
         QPushButton#primary { background:#F17818; color:#FFFFFF; border:0; font-weight:700; }
+        QPushButton#connected { background:#207754; color:#FFFFFF; border:0; font-weight:700; }
         QPushButton#nav { text-align:left; padding:12px; border:0; background:transparent; }
         QPushButton#nav:checked { background:#164B8E; border-radius:8px; color:#FFFFFF; }
         QComboBox,QDateEdit,QDateTimeEdit,QLineEdit,QPlainTextEdit { background:#121D34; color:#E8EEF8; border:1px solid #2B3D59; border-radius:5px; padding:7px; }
@@ -828,6 +870,19 @@ class MainWindow(QMainWindow):
         warehouse = self.selected_warehouse()
         selected_date = self.day.date().toPython()
         metrics = [m for m in self.store.metrics(warehouse) if m.hour_start.date() == selected_date]
+        available_hours = [hour.hour for hour in self.store.loaded_hours(warehouse, selected_date)]
+        available_hours = sorted(set(available_hours) | {m.hour_start.hour for m in metrics}, reverse=True)
+        selected_hour = self.hour_filter.currentData()
+        self.hour_filter.blockSignals(True)
+        self.hour_filter.clear()
+        self.hour_filter.addItem("Tất cả giờ có dữ liệu", None)
+        for hour in available_hours:
+            self.hour_filter.addItem(f"{hour:02d}:00", hour)
+        if selected_hour in available_hours:
+            self.hour_filter.setCurrentIndex(self.hour_filter.findData(selected_hour))
+        self.hour_filter.blockSignals(False)
+        selected_hour = self.hour_filter.currentData()
+        visible_hours = [selected_hour] if selected_hour is not None else available_hours
         email_filter = self._active_filter(warehouse)
         if email_filter is not None:
             metrics = [m for m in metrics if m.operator_email.casefold() in email_filter]
@@ -838,14 +893,16 @@ class MainWindow(QMainWindow):
             self.watch_hint.setText(f"Đang lọc {len(email_filter or ())} Putter theo Ops ID")
         else:
             self.watch_hint.setText("Mặc định: tất cả operator")
-        by_operator = {m.operator_email: {m.hour_start.hour: m for m in metrics} for m in metrics}
+        by_operator = {m.operator_email: {m.hour_start.hour: m for m in metrics} for m in metrics if m.hour_start.hour in visible_hours}
         operators = sorted(by_operator, key=lambda op: (-sum(m.actual_qty for m in by_operator[op].values()), op.casefold()))
+        self.hour_table.setColumnCount(1 + len(visible_hours))
+        self.hour_table.setHorizontalHeaderLabels(["Putter"] + [f"{hour:02d}:00" for hour in visible_hours])
         self.hour_table.setRowCount(len(operators) + 1)
         total_item = QTableWidgetItem("Total")
         total_item.setForeground(QColor("#F6A344"))
         total_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
         self.hour_table.setItem(0, 0, total_item)
-        for col, hour in enumerate(range(23, -1, -1), 1):
+        for col, hour in enumerate(visible_hours, 1):
             hour_metrics = [by_operator[op].get(hour) for op in operators]
             items = sum(m.actual_qty for m in hour_metrics if m)
             seconds = sum(m.active_seconds for m in hour_metrics if m)
@@ -853,7 +910,8 @@ class MainWindow(QMainWindow):
             self._put(self.hour_table, 0, col, self._rate(value), center=True, accent=True)
         for row_index, operator in enumerate(operators, 1):
             self._put(self.hour_table, row_index, 0, operator)
-            for col, hour in enumerate(range(23, -1, -1), 1):
+            self.hour_table.item(row_index, 0).setToolTip("Bấm một lần để copy email")
+            for col, hour in enumerate(visible_hours, 1):
                 metric = by_operator[operator].get(hour)
                 self._put(self.hour_table, row_index, col, self._rate(metric.rate) if metric else "—", center=True)
         self.hour_table.resizeRowsToContents()
@@ -896,24 +954,28 @@ class MainWindow(QMainWindow):
         grouped: dict[str, list[HourMetric]] = defaultdict(list)
         for metric in metrics:
             grouped[metric.operator_email].append(metric)
-        self.summary_table.setRowCount(len(grouped))
-        for row_index, operator in enumerate(sorted(grouped, key=str.casefold)):
+        output_rows: list[tuple[str, str, float, int, float | None, bool]] = []
+        for operator in sorted(grouped, key=str.casefold):
             values = grouped[operator]
             items = sum(m.actual_qty for m in values)
             seconds = sum(m.active_seconds for m in values)
             rate = items / (seconds / 3600) if seconds else None
-            self._put(self.summary_table, row_index, 0, operator)
-            self._put(self.summary_table, row_index, 1, self._qty(items), center=True)
-            self._put(self.summary_table, row_index, 2, self._duration(seconds), center=True)
-            self._put(self.summary_table, row_index, 3, self._rate(rate), center=True, accent=True)
-        detail = sorted(metrics, key=lambda m: (m.operator_email.casefold(), m.hour_start))
-        self.detail_table.setRowCount(len(detail))
-        for index, metric in enumerate(detail):
-            self._put(self.detail_table, index, 0, metric.operator_email)
-            self._put(self.detail_table, index, 1, metric.hour_start.strftime("%d/%m %H:00"))
-            self._put(self.detail_table, index, 2, self._qty(metric.actual_qty), center=True)
-            self._put(self.detail_table, index, 3, self._duration(metric.active_seconds), center=True)
-            self._put(self.detail_table, index, 4, self._rate(metric.rate), center=True, accent=True)
+            output_rows.append((operator, "Tổng giai đoạn", items, seconds, rate, True))
+            for metric in sorted(values, key=lambda m: m.hour_start):
+                output_rows.append((operator, metric.hour_start.strftime("%d/%m %H:00"), metric.actual_qty, metric.active_seconds, metric.rate, False))
+        self.results_table.setRowCount(len(output_rows))
+        for row_index, (operator, period, items, seconds, rate, is_total) in enumerate(output_rows):
+            name_item = QTableWidgetItem(operator)
+            name_item.setToolTip("Bấm một lần để copy email")
+            if is_total:
+                name_item.setForeground(QColor("#F6A344"))
+                name_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+            self.results_table.setItem(row_index, 0, name_item)
+            self._put(self.results_table, row_index, 1, period)
+            self._put(self.results_table, row_index, 2, self._qty(items), center=True)
+            self._put(self.results_table, row_index, 3, self._duration(seconds), center=True)
+            self._put(self.results_table, row_index, 4, self._rate(rate), center=True, accent=True)
+        self.results_table.resizeRowsToContents()
         unknown = [ops_id for ops_id, email in mapping.items() if not email]
         prefix = f"Không map được: {', '.join(unknown)} · " if unknown else ""
         total_items = sum(m.actual_qty for m in metrics)
@@ -925,8 +987,21 @@ class MainWindow(QMainWindow):
         )
 
     def refresh_search_if_ready(self, *_args) -> None:
-        if self.tabs.currentIndex() == 1 and self.summary_table.rowCount():
+        if self.tabs.currentIndex() == 1 and self.results_table.rowCount():
             self.run_search()
+
+    def _copy_email_from_cell(self, row: int, column: int) -> None:
+        table = self.sender()
+        if column != 0 or not isinstance(table, QTableWidget):
+            return
+        item = table.item(row, column)
+        if not item:
+            return
+        email = item.text().strip()
+        if "@" not in email:
+            return
+        QApplication.clipboard().setText(email)
+        self.status.setText(f"Đã copy {email}")
 
     def edit_watchlist(self) -> None:
         warehouse = self.selected_warehouse()
@@ -980,14 +1055,23 @@ class MainWindow(QMainWindow):
             return
         self.worker = WmsWorker()
         self.worker.status.connect(self.status.setText)
-        self.worker.warehouse_seen.connect(self._warehouse_seen)
+        self.connect_button.setText("Đang mở WMS…")
+        self.worker.session_changed.connect(self._on_wms_session)
         self.worker.job_done.connect(self._job_done)
         self.worker.start()
 
-    def _warehouse_seen(self, warehouse: str) -> None:
-        current = self.selected_warehouse()
-        self.warehouse.setCurrentText(warehouse)
-        self.status.setText(f"WMS kho: {warehouse}" + (" · chọn kho trong Chrome để đổi" if current != warehouse else ""))
+    def _on_wms_session(self, warehouse: str, logged_in: bool) -> None:
+        self.connect_button.setText("Đã đăng nhập" if logged_in else "Đăng nhập WMS")
+        self.connect_button.setObjectName("connected" if logged_in else "primary")
+        self.connect_button.style().unpolish(self.connect_button)
+        self.connect_button.style().polish(self.connect_button)
+        if warehouse:
+            self.warehouse.setCurrentText(warehouse)
+        if logged_in:
+            self.status.setText(f"Đã đăng nhập WMS · kho {warehouse}")
+            self._enqueue_missing_hours(warehouse)
+        else:
+            self.status.setText("Chrome WMS đang mở · đăng nhập rồi chọn kho")
 
     def fetch_previous_hour(self, manual: bool) -> None:
         warehouse = self.selected_warehouse()
@@ -999,35 +1083,81 @@ class MainWindow(QMainWindow):
             return
         now = datetime.now(HCMC)
         target = (now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)).replace(tzinfo=None)
-        self._request_export(warehouse, target, manual)
+        self._request_export(warehouse, target, source="manual")
 
-    def _request_export(self, warehouse: str, hour_start: datetime, manual: bool) -> None:
+    def _enqueue_missing_hours(self, warehouse: str) -> None:
+        if not self.worker or not self.worker.isRunning():
+            return
+        now = datetime.now(HCMC).replace(tzinfo=None)
+        first = datetime.combine(now.date(), dt_time.min)
+        last = _hour_start(now) - timedelta(hours=1)
+        if last < first:
+            return
+        missing: list[datetime] = []
+        hour = first
+        while hour <= last:
+            if not self.store.has_hour(warehouse, hour):
+                missing.append(hour)
+            hour += timedelta(hours=1)
+        if self.backfill_warehouse != warehouse:
+            self.backfill_queue.clear()
+            self.backfill_warehouse = warehouse
+        queued = set(self.backfill_queue)
+        self.backfill_queue = sorted(queued | set(missing), reverse=True)
+        if self.backfill_queue:
+            self.backfill_active = True
+            self.status.setText(f"Đang bù {len(self.backfill_queue)} khung giờ thiếu từ 00:00 hôm nay…")
+            self._continue_backfill()
+
+    def _continue_backfill(self) -> None:
+        if self.fetching or not self.backfill_active:
+            return
+        while self.backfill_queue:
+            hour = self.backfill_queue.pop(0)
+            if self.store.has_hour(self.backfill_warehouse, hour):
+                continue
+            self._request_export(self.backfill_warehouse, hour, source="backfill")
+            return
+        self.backfill_active = False
+        self.status.setText(f"Đã bù xong các khung giờ còn thiếu · kho {self.backfill_warehouse}")
+
+    def _request_export(self, warehouse: str, hour_start: datetime, source: str = "manual") -> None:
         if self.fetching:
             return
         self.fetching = True
         self.fetch_button.setEnabled(False)
         self.status.setText(f"Đang export {hour_start:%d/%m %H}:00–{(hour_start + timedelta(hours=1)):%H}:00…")
         request_id = str(uuid.uuid4())
-        self.pending[request_id] = lambda result: self._export_done(result, warehouse, hour_start, scheduled=not manual)
+        self.pending[request_id] = lambda result: self._export_done(result, warehouse, hour_start, source)
         self.worker.submit(request_id, "export_hour", {"warehouse": warehouse, "hour_start": hour_start.isoformat(timespec="seconds")})
 
-    def _export_done(self, result: dict, warehouse: str, hour_start: datetime, scheduled: bool = False) -> None:
+    def _export_done(self, result: dict, warehouse: str, hour_start: datetime, source: str = "manual") -> None:
         self.fetching = False
         self.fetch_button.setEnabled(True)
         if not result.get("ok"):
+            if source == "backfill":
+                self.backfill_queue.clear()
+                self.backfill_active = False
             self._show_worker_error(result)
             return
         try:
             rows = parse_report(io.BytesIO(result["result"]["xlsx"]))
             matching = [row for row in rows if row.warehouse.casefold() == warehouse.casefold() and _hour_start(row.operated_at) == hour_start]
-            hours, warehouses = self.store.replace_report_rows(matching, [(warehouse, hour_start)])
-            if scheduled:
-                self.store.mark_scheduled_run(warehouse, hour_start.isoformat(timespec="hours"))
+            self.store.replace_report_rows(
+                matching,
+                [(warehouse, hour_start)],
+                task_id=str(result["result"].get("task_id", "")),
+            )
             self.refresh_hourly()
             self.status.setText(f"Đã lưu {hour_start:%d/%m %H}:00 · {len(matching)} dòng · {result['result'].get('task_id') or 'Report Center'}")
             if self.tabs.currentIndex() == 1:
                 self.run_search()
+            if source == "backfill":
+                QTimer.singleShot(250, self._continue_backfill)
         except Exception as exc:
+            if source == "backfill":
+                self.backfill_queue.clear()
+                self.backfill_active = False
             self.status.setText("Không đọc được report vừa tải")
             QMessageBox.critical(self, "Không đọc được report", str(exc))
 
@@ -1044,11 +1174,9 @@ class MainWindow(QMainWindow):
         now = datetime.now(HCMC)
         self._check_reminders(now)
         if now.minute == 5 and now.second < 25:
-            target = (now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)).replace(tzinfo=None)
             warehouse = self.selected_warehouse()
-            key = target.isoformat(timespec="hours")
-            if warehouse and self.worker and self.worker.isRunning() and not self.store.scheduled_run_done(warehouse, key):
-                self._request_export(warehouse, target, manual=False)
+            if warehouse and self.worker and self.worker.isRunning():
+                self._enqueue_missing_hours(warehouse)
 
     def _check_reminders(self, now: datetime) -> None:
         warehouse = self.selected_warehouse()

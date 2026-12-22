@@ -6,10 +6,14 @@ App desktop theo dõi productivity của Putter trong Trouble Shoot. Giao diện
 
 - Mở Chrome profile riêng bằng Playwright để đăng nhập WMS và chọn kho.
 - Mỗi giờ ở phút `:05`, export Rack Transfer Order cho giờ vừa kết thúc. Có nút **Kéo giờ trước** để chạy thủ công.
+- Khi đăng nhập WMS lần đầu, tự bù các giờ thiếu từ 00:00 hôm nay đến giờ vừa hoàn tất; các giờ đã tải được ghi nhận kể cả khi không có dòng dữ liệu.
+- Nút đăng nhập đổi thành **Đã đăng nhập** khi nhận được session WMS và kho đang chọn.
+- Bảng giờ chỉ hiện các khung đã tải, gần nhất trước; có bộ lọc để chọn một khung giờ.
 - Ghép `Last Operator` với `Actual Qty`; giờ thao tác lấy từ `Last Operate Time`.
 - Tính Items/giờ theo khoảng thời gian đo được. Task kéo qua ranh giới giờ được chia theo phần giao nhau với từng giờ; ví dụ 02:50–03:05 tính 10 phút ở 02:00 và 5 phút ở 03:00.
 - Hiện `—` nếu không có khoảng thời gian đo được (ví dụ chỉ có một mốc thời gian).
-- Tra cứu một hoặc nhiều Ops ID/email theo ngày hoặc khoảng giờ.
+- Tra cứu một hoặc nhiều Ops ID/email theo ngày hoặc khoảng giờ trong một bảng cuộn; mỗi Putter có dòng tổng và các dòng theo giờ.
+- Bấm một lần vào email Putter để copy.
 - Nút **Ops trả reverse**, nhắc lúc 07:00, 13:00, 22:00. Bỏ qua nhắc sẽ xóa list cũ và trở về toàn bộ operator.
 - Kiểm tra GitHub Releases khi khởi động và báo khi có tag mới hơn.
 - Có nút Import Excel để xem dữ liệu lịch sử đã tải trước đó.
@@ -37,7 +41,7 @@ Chọn **Đăng nhập WMS**, đăng nhập/chọn kho trong cửa sổ Chrome r
 
 1. Giải nén gói source rồi upload các file vào repo `tinhdo-maker/TBS-Productivity`.
 2. Push lên `main` để GitHub Actions build thử và lưu `.exe` trong **Actions → Artifacts**.
-3. Khi muốn phát hành, tạo tag dạng `v0.1.0` hoặc `v0.1.1` và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
+3. Khi muốn phát hành, tạo tag dạng `v0.2.0` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
 4. Khi cập nhật `APP_VERSION` trong `app.py`, tạo tag release cùng số version đó để thông báo cập nhật khớp.
 
 ## Cần xác nhận khi thử với WMS
