@@ -13,12 +13,14 @@ App desktop theo dõi productivity của Putter trong Trouble Shoot. Giao diện
 - Ghép `Last Operator` với `Actual Qty`; giờ thao tác lấy từ `Last Operate Time`.
 - Tính Items/giờ theo khoảng thời gian đo được. Task kéo qua ranh giới giờ được chia theo phần giao nhau với từng giờ; ví dụ 02:50–03:05 tính 10 phút ở 02:00 và 5 phút ở 03:00.
 - Hiện `—` nếu không có khoảng thời gian đo được (ví dụ chỉ có một mốc thời gian).
-- Tra cứu một hoặc nhiều Ops ID/email theo ngày hoặc khoảng giờ trong một bảng cuộn; mỗi Putter có dòng tổng và các dòng theo giờ.
-- Bấm một lần vào email Putter để copy.
+- Tra cứu một hoặc nhiều Ops ID/email theo ngày hoặc khoảng giờ; chế độ khoảng giờ chọn ngày và giờ riêng bằng dropdown, giờ cuối được tính trọn vẹn.
+- Bảng tra cứu có bộ lọc `Trung bình` hoặc `Từng giờ`, hiển thị lần lượt số tổng giai đoạn hoặc từng khung giờ.
+- Cột thời gian làm việc trong bảng tra cứu dùng nhãn `Working Hour`.
+- Có thể bấm email Putter để copy.
 - Nút **Ops trả reverse**, nhắc lúc 07:00, 13:00, 22:00. Bỏ qua nhắc sẽ xóa list cũ và trở về toàn bộ operator.
 - Danh sách giám sát nhận Ops ID hoặc email; Ops ID được tra trong WMS theo kho đã chọn.
 - Kiểm tra GitHub Releases khi khởi động và báo khi có tag mới hơn.
-- Có nút Import Excel để xem dữ liệu lịch sử đã tải trước đó.
+- Nút **Import Excel** nạp thủ công file `.xlsx` Rack Transfer Order đã export từ WMS vào dữ liệu cục bộ; app đọc `WHS`, `Task ID`, `Actual Qty`, `Last Operator` và `Last Operate Time`.
 
 ## Quy tắc tính bản thô
 
@@ -43,7 +45,7 @@ Chọn **Đăng nhập WMS**, đăng nhập/chọn kho trong cửa sổ Chrome r
 
 1. Giải nén gói source rồi upload các file vào repo `tinhdo-maker/TBS-Productivity`.
 2. Push lên `main` để GitHub Actions build thử và lưu `.exe` trong **Actions → Artifacts**.
-3. Khi muốn phát hành, tạo tag dạng `v0.2.2` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
+3. Khi muốn phát hành, tạo tag dạng `v0.2.3` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
 4. Khi cập nhật `APP_VERSION` trong `app.py`, tạo tag release cùng số version đó để thông báo cập nhật khớp.
 
 ## Cần xác nhận khi thử với WMS

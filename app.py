@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDateEdit,
-    QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -45,7 +44,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "TBSProductivity"
-APP_VERSION = "0.2.2"
+APP_VERSION = "0.2.3"
 REPO = "tinhdo-maker/TBS-Productivity"
 WMS_URL = "https://wms.ssc.shopee.vn"
 WMS_API = f"{WMS_URL}/api/v2/apps"
@@ -653,6 +652,7 @@ class MainWindow(QMainWindow):
         self.worker: WmsWorker | None = None
         self.pending: dict[str, Callable[[dict], None]] = {}
         self.fetching = False
+        self.search_metrics: list[HourMetric] = []
         self.setWindowTitle("Putter Trouble Shoot Productivity")
         self.resize(1460, 850)
         icon_path = Path(__file__).resolve().parent / "assets" / "tbs-productivity.ico"
@@ -770,7 +770,7 @@ class MainWindow(QMainWindow):
         self.watch_hint.setObjectName("hint")
         row.addWidget(self.watch_hint)
         layout.addLayout(row)
-        caption = QLabel("Mỗi ô là Items/giờ = Actual Qty của giờ ÷ thời gian đo được trong giờ. Dấu —: không có đủ mốc thời gian.")
+        caption = QLabel("Mỗi ô là Items/giờ = Actual Qty của giờ ÷ Working Hour trong giờ. Dấu —: không có đủ mốc thời gian.")
         caption.setObjectName("card")
         caption.setWordWrap(True)
         layout.addWidget(caption)
@@ -794,15 +794,29 @@ class MainWindow(QMainWindow):
         self.search_mode.currentTextChanged.connect(self._search_mode_changed)
         controls.addWidget(self.search_mode)
         controls.addWidget(QLabel("Từ"))
-        self.search_start = QDateTimeEdit(QDateTime.currentDateTime().addDays(-1))
+        self.search_start = QDateEdit(QDate.currentDate().addDays(-1))
         self.search_start.setCalendarPopup(True)
-        self.search_start.setDisplayFormat("dd/MM/yyyy HH:mm")
+        self.search_start.setDisplayFormat("dd/MM/yyyy")
+        self.search_start.setMinimumWidth(125)
         controls.addWidget(self.search_start)
+        self.search_start_hour = QComboBox()
+        self.search_start_hour.addItems([f"{hour:02d}:00" for hour in range(24)])
+        self.search_start_hour.setCurrentIndex(QDateTime.currentDateTime().time().hour())
+        self.search_start_hour.setFixedWidth(78)
+        self.search_start_hour.setToolTip("Giờ bắt đầu; chỉ dùng ở chế độ Khoảng giờ")
+        controls.addWidget(self.search_start_hour)
         controls.addWidget(QLabel("Đến"))
-        self.search_end = QDateTimeEdit(QDateTime.currentDateTime())
+        self.search_end = QDateEdit(QDate.currentDate())
         self.search_end.setCalendarPopup(True)
-        self.search_end.setDisplayFormat("dd/MM/yyyy HH:mm")
+        self.search_end.setDisplayFormat("dd/MM/yyyy")
+        self.search_end.setMinimumWidth(125)
         controls.addWidget(self.search_end)
+        self.search_end_hour = QComboBox()
+        self.search_end_hour.addItems([f"{hour:02d}:00" for hour in range(24)])
+        self.search_end_hour.setCurrentIndex(QDateTime.currentDateTime().time().hour())
+        self.search_end_hour.setFixedWidth(78)
+        self.search_end_hour.setToolTip("Chọn giờ cuối; giờ đã chọn được tính trọn vẹn")
+        controls.addWidget(self.search_end_hour)
         layout.addLayout(controls)
         ids_row = QHBoxLayout()
         ids_row.addWidget(QLabel("Ops ID / email (ngăn cách bằng dấu phẩy)"))
@@ -818,10 +832,20 @@ class MainWindow(QMainWindow):
         self.search_summary.setObjectName("card")
         self.search_summary.setWordWrap(True)
         layout.addWidget(self.search_summary)
-        layout.addWidget(QLabel("Putter · tổng giai đoạn và từng khung giờ"))
+        view_controls = QHBoxLayout()
+        view_controls.addWidget(QLabel("Hiển thị"))
+        self.search_view = QComboBox()
+        self.search_view.addItem("Trung bình", "average")
+        self.search_view.addItem("Từng giờ", "hourly")
+        self.search_view.setMinimumWidth(135)
+        self.search_view.setToolTip("Trung bình cho toàn bộ giai đoạn đã chọn; Từng giờ hiển thị riêng từng khung giờ.")
+        self.search_view.currentIndexChanged.connect(self._render_search_results)
+        view_controls.addWidget(self.search_view)
+        view_controls.addStretch(1)
+        layout.addLayout(view_controls)
         self.results_table = QTableWidget()
         self.results_table.setColumnCount(5)
-        self.results_table.setHorizontalHeaderLabels(["Putter · bấm để copy", "Phạm vi", "Items", "Thời gian đo", "Productivity (Items/giờ)"])
+        self.results_table.setHorizontalHeaderLabels(["Putter", "Phạm vi", "Items", "Working Hour", "Productivity (Items/giờ)"])
         self.results_table.verticalHeader().setVisible(False)
         self.results_table.verticalHeader().setDefaultSectionSize(38)
         self.results_table.horizontalHeader().setStretchLastSection(True)
@@ -830,6 +854,7 @@ class MainWindow(QMainWindow):
         self.results_table.setMaximumHeight(255)
         self.results_table.cellClicked.connect(self._copy_email_from_cell)
         layout.addWidget(self.results_table, 1)
+        self._search_mode_changed(self.search_mode.currentText())
 
     @staticmethod
     def _stylesheet() -> str:
@@ -848,7 +873,7 @@ class MainWindow(QMainWindow):
         QPushButton#connected { background:#207754; color:#FFFFFF; border:0; font-weight:700; }
         QPushButton#nav { text-align:left; padding:12px; border:0; background:transparent; }
         QPushButton#nav:checked { background:#164B8E; border-radius:8px; color:#FFFFFF; }
-        QComboBox,QDateEdit,QDateTimeEdit,QLineEdit,QPlainTextEdit { background:#121D34; color:#E8EEF8; border:1px solid #2B3D59; border-radius:5px; padding:7px; }
+        QComboBox,QDateEdit,QLineEdit,QPlainTextEdit { background:#121D34; color:#E8EEF8; border:1px solid #2B3D59; border-radius:5px; padding:7px; }
         QTabWidget::pane { border:1px solid #2A3B57; border-radius:6px; }
         QTabBar::tab { background:#14213A; color:#AFC0D9; padding:9px 14px; margin-right:3px; }
         QTabBar::tab:selected { color:#FFFFFF; background:#1D3761; border-bottom:2px solid #F49A32; }
@@ -863,8 +888,8 @@ class MainWindow(QMainWindow):
 
     def _search_mode_changed(self, mode: str) -> None:
         is_day = mode == "Ngày"
-        self.search_start.setDisplayFormat("dd/MM/yyyy" if is_day else "dd/MM/yyyy HH:mm")
-        self.search_end.setDisplayFormat("dd/MM/yyyy" if is_day else "dd/MM/yyyy HH:mm")
+        self.search_start_hour.setEnabled(not is_day)
+        self.search_end_hour.setEnabled(not is_day)
 
     def selected_warehouse(self) -> str:
         return self.warehouse.currentText().strip().upper()
@@ -938,7 +963,6 @@ class MainWindow(QMainWindow):
             self._put(self.hour_table, 0, col, self._rate(value), center=True, accent=True)
         for row_index, operator in enumerate(operators, 1):
             self._put(self.hour_table, row_index, 0, operator)
-            self.hour_table.item(row_index, 0).setToolTip("Bấm một lần để copy email")
             for col, hour in enumerate(visible_hours, 1):
                 metric = by_operator[operator].get(hour)
                 self._put(self.hour_table, row_index, col, self._rate(metric.rate) if metric else "—", center=True)
@@ -968,8 +992,8 @@ class MainWindow(QMainWindow):
             if end_day < start_day:
                 return datetime.combine(start_day, dt_time.min), datetime.combine(start_day, dt_time.min)
             return datetime.combine(start_day, dt_time.min), datetime.combine(end_day + timedelta(days=1), dt_time.min)
-        start = self.search_start.dateTime().toPython().replace(tzinfo=None)
-        end = self.search_end.dateTime().toPython().replace(tzinfo=None)
+        start = datetime.combine(self.search_start.date().toPython(), dt_time(hour=self.search_start_hour.currentIndex()))
+        end = datetime.combine(self.search_end.date().toPython(), dt_time(hour=self.search_end_hour.currentIndex())) + timedelta(hours=1)
         return start, end
 
     def _finish_search(self, warehouse: str, start: datetime, end: datetime, mapping: dict[str, str | None]) -> None:
@@ -979,22 +1003,40 @@ class MainWindow(QMainWindow):
             if m.hour_start < end and m.hour_start + timedelta(hours=1) > start
             and (not mapping or m.operator_email.casefold() in wanted)
         ]
+        self.search_metrics = metrics
         grouped: dict[str, list[HourMetric]] = defaultdict(list)
         for metric in metrics:
             grouped[metric.operator_email].append(metric)
+        self._render_search_results()
+        unknown = [ops_id for ops_id, email in mapping.items() if not email]
+        prefix = f"Không map được: {', '.join(unknown)} · " if unknown else ""
+        total_items = sum(m.actual_qty for m in metrics)
+        total_seconds = sum(m.active_seconds for m in metrics)
+        overall = total_items / (total_seconds / 3600) if total_seconds else None
+        self.search_summary.setText(
+            f"{prefix}{len(grouped)} Putter · {self._qty(total_items)} Items · Working Hour: {self._duration(total_seconds)} · "
+            f"Tổng Productivity: {self._rate(overall)} Items/giờ. Khoảng {start:%d/%m/%Y %H:%M} – {end:%d/%m/%Y %H:%M}."
+        )
+
+    def _render_search_results(self, *_args) -> None:
+        grouped: dict[str, list[HourMetric]] = defaultdict(list)
+        for metric in self.search_metrics:
+            grouped[metric.operator_email].append(metric)
         output_rows: list[tuple[str, str, float, int, float | None, bool]] = []
+        show_average = self.search_view.currentData() == "average"
         for operator in sorted(grouped, key=str.casefold):
             values = grouped[operator]
-            items = sum(m.actual_qty for m in values)
-            seconds = sum(m.active_seconds for m in values)
-            rate = items / (seconds / 3600) if seconds else None
-            output_rows.append((operator, "Tổng giai đoạn", items, seconds, rate, True))
-            for metric in sorted(values, key=lambda m: m.hour_start):
-                output_rows.append((operator, metric.hour_start.strftime("%d/%m %H:00"), metric.actual_qty, metric.active_seconds, metric.rate, False))
+            if show_average:
+                items = sum(m.actual_qty for m in values)
+                seconds = sum(m.active_seconds for m in values)
+                rate = items / (seconds / 3600) if seconds else None
+                output_rows.append((operator, "Trung bình giai đoạn", items, seconds, rate, True))
+            else:
+                for metric in sorted(values, key=lambda m: m.hour_start):
+                    output_rows.append((operator, metric.hour_start.strftime("%d/%m %H:00"), metric.actual_qty, metric.active_seconds, metric.rate, False))
         self.results_table.setRowCount(len(output_rows))
         for row_index, (operator, period, items, seconds, rate, is_total) in enumerate(output_rows):
             name_item = QTableWidgetItem(operator)
-            name_item.setToolTip("Bấm một lần để copy email")
             if is_total:
                 name_item.setForeground(QColor("#F6A344"))
                 name_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
@@ -1004,15 +1046,6 @@ class MainWindow(QMainWindow):
             self._put(self.results_table, row_index, 3, self._duration(seconds), center=True)
             self._put(self.results_table, row_index, 4, self._rate(rate), center=True, accent=True)
         self.results_table.resizeRowsToContents()
-        unknown = [ops_id for ops_id, email in mapping.items() if not email]
-        prefix = f"Không map được: {', '.join(unknown)} · " if unknown else ""
-        total_items = sum(m.actual_qty for m in metrics)
-        total_seconds = sum(m.active_seconds for m in metrics)
-        overall = total_items / (total_seconds / 3600) if total_seconds else None
-        self.search_summary.setText(
-            f"{prefix}{len(grouped)} Putter · {self._qty(total_items)} Items · {self._duration(total_seconds)} đo được · "
-            f"Tổng Productivity: {self._rate(overall)} Items/giờ. Khoảng {start:%d/%m/%Y %H:%M} – {end:%d/%m/%Y %H:%M}."
-        )
 
     def refresh_search_if_ready(self, *_args) -> None:
         if self.tabs.currentIndex() == 1 and self.results_table.rowCount():
