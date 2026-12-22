@@ -6,7 +6,8 @@ App desktop theo dõi productivity của Putter trong Trouble Shoot. Giao diện
 
 - Mở Chrome profile riêng bằng Playwright để đăng nhập WMS và chọn kho.
 - Mỗi giờ ở phút `:05`, export Rack Transfer Order cho giờ vừa kết thúc. Có nút **Kéo giờ trước** để chạy thủ công.
-- Khi đăng nhập WMS lần đầu, tự bù các giờ thiếu từ 00:00 hôm nay đến giờ vừa hoàn tất; các giờ đã tải được ghi nhận kể cả khi không có dòng dữ liệu.
+- Report Center lọc theo `Create Time`, còn productivity chia theo `Last Operate Time`. Vì vậy app tìm task được tạo từ 00:00 đến hết giờ cần lấy rồi mới chia dòng theo `Last Operate Time`.
+- Lần đồng bộ đầu trong ngày sẽ rà lại từ 00:00 để sửa cả những khung giờ đã tải trước đó; các lần sau chỉ lưu khung `Last Operate Time` vừa đóng.
 - Nút đăng nhập đổi thành **Đã đăng nhập** khi nhận được session WMS và kho đang chọn.
 - Bảng giờ chỉ hiện các khung đã tải, gần nhất trước; có bộ lọc để chọn một khung giờ.
 - Ghép `Last Operator` với `Actual Qty`; giờ thao tác lấy từ `Last Operate Time`.
@@ -42,7 +43,7 @@ Chọn **Đăng nhập WMS**, đăng nhập/chọn kho trong cửa sổ Chrome r
 
 1. Giải nén gói source rồi upload các file vào repo `tinhdo-maker/TBS-Productivity`.
 2. Push lên `main` để GitHub Actions build thử và lưu `.exe` trong **Actions → Artifacts**.
-3. Khi muốn phát hành, tạo tag dạng `v0.2.1` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
+3. Khi muốn phát hành, tạo tag dạng `v0.2.2` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
 4. Khi cập nhật `APP_VERSION` trong `app.py`, tạo tag release cùng số version đó để thông báo cập nhật khớp.
 
 ## Cần xác nhận khi thử với WMS

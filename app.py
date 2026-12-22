@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "TBSProductivity"
-APP_VERSION = "0.2.1"
+APP_VERSION = "0.2.2"
 REPO = "tinhdo-maker/TBS-Productivity"
 WMS_URL = "https://wms.ssc.shopee.vn"
 WMS_API = f"{WMS_URL}/api/v2/apps"
@@ -271,6 +271,13 @@ class LocalStore:
                     task_id TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (warehouse, hour_start)
                 );
+                CREATE TABLE IF NOT EXISTS daily_backfills (
+                    warehouse TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    fetched_at TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (warehouse, day)
+                );
                 """
             )
 
@@ -316,6 +323,21 @@ class LocalStore:
                 (warehouse, hour_key, warehouse, hour_key),
             ).fetchone()
         return row is not None
+
+    def has_daily_backfill(self, warehouse: str, day: date) -> bool:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM daily_backfills WHERE warehouse=? AND day=? LIMIT 1",
+                (warehouse, day.isoformat()),
+            ).fetchone()
+        return row is not None
+
+    def mark_daily_backfill(self, warehouse: str, day: date, task_id: str = "") -> None:
+        with self._connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO daily_backfills(warehouse,day,fetched_at,task_id) VALUES(?,?,?,?)",
+                (warehouse, day.isoformat(), datetime.now().isoformat(timespec="seconds"), task_id),
+            )
 
     def loaded_hours(self, warehouse: str, day: date) -> list[datetime]:
         start = datetime.combine(day, dt_time.min).isoformat(timespec="seconds")
@@ -458,10 +480,13 @@ class WmsWorker(QThread):
         active_warehouse = next((c["value"] for c in context.cookies(WMS_URL) if c["name"] == "wms_setting_whs_v2"), "")
         if active_warehouse and active_warehouse.casefold() != warehouse.casefold():
             raise RuntimeError(f"Kho trong app là {warehouse}, nhưng WMS đang chọn {active_warehouse}. Hãy chọn cùng một kho trong Chrome.")
-        hour = datetime.fromisoformat(payload["hour_start"])
-        start = hour.replace(tzinfo=HCMC)
-        end = start + timedelta(hours=1)
-        date_from, date_to = int(start.timestamp()), int(end.timestamp())
+        hour = datetime.fromisoformat(payload["hour_start"]).replace(tzinfo=None)
+        report_start = datetime.combine(hour.date(), dt_time.min).replace(tzinfo=HCMC)
+        report_end = (hour + timedelta(hours=1)).replace(tzinfo=HCMC)
+        # Report Center's date filter is Create Time. Search from midnight so
+        # tasks created earlier today can still contribute their later
+        # Last Operate Time rows to the requested hour.
+        date_from, date_to = int(report_start.timestamp()), int(report_end.timestamp())
         extra_data = {
             "timeRange": 1,
             "module": 4,
@@ -628,9 +653,6 @@ class MainWindow(QMainWindow):
         self.worker: WmsWorker | None = None
         self.pending: dict[str, Callable[[dict], None]] = {}
         self.fetching = False
-        self.backfill_queue: list[datetime] = []
-        self.backfill_warehouse = ""
-        self.backfill_active = False
         self.setWindowTitle("Putter Trouble Shoot Productivity")
         self.resize(1460, 850)
         icon_path = Path(__file__).resolve().parent / "assets" / "tbs-productivity.ico"
@@ -1112,33 +1134,11 @@ class MainWindow(QMainWindow):
         last = _hour_start(now) - timedelta(hours=1)
         if last < first:
             return
-        missing: list[datetime] = []
-        hour = first
-        while hour <= last:
-            if not self.store.has_hour(warehouse, hour):
-                missing.append(hour)
-            hour += timedelta(hours=1)
-        if self.backfill_warehouse != warehouse:
-            self.backfill_queue.clear()
-            self.backfill_warehouse = warehouse
-        queued = set(self.backfill_queue)
-        self.backfill_queue = sorted(queued | set(missing), reverse=True)
-        if self.backfill_queue:
-            self.backfill_active = True
-            self.status.setText(f"Đang bù {len(self.backfill_queue)} khung giờ thiếu từ 00:00 hôm nay…")
-            self._continue_backfill()
-
-    def _continue_backfill(self) -> None:
-        if self.fetching or not self.backfill_active:
-            return
-        while self.backfill_queue:
-            hour = self.backfill_queue.pop(0)
-            if self.store.has_hour(self.backfill_warehouse, hour):
-                continue
-            self._request_export(self.backfill_warehouse, hour, source="backfill")
-            return
-        self.backfill_active = False
-        self.status.setText(f"Đã bù xong các khung giờ còn thiếu · kho {self.backfill_warehouse}")
+        if not self.store.has_daily_backfill(warehouse, now.date()):
+            self.status.setText("Đang đồng bộ lại dữ liệu từ 00:00 để rà theo Last Operate Time…")
+            self._request_export(warehouse, last, source="backfill")
+        elif not self.store.has_hour(warehouse, last):
+            self._request_export(warehouse, last, source="scheduled")
 
     def _request_export(self, warehouse: str, hour_start: datetime, source: str = "manual") -> None:
         if self.fetching:
@@ -1154,29 +1154,45 @@ class MainWindow(QMainWindow):
         self.fetching = False
         self.fetch_button.setEnabled(True)
         if not result.get("ok"):
-            if source == "backfill":
-                self.backfill_queue.clear()
-                self.backfill_active = False
             self._show_worker_error(result)
             return
         try:
             rows = parse_report(io.BytesIO(result["result"]["xlsx"]))
-            matching = [row for row in rows if row.warehouse.casefold() == warehouse.casefold() and _hour_start(row.operated_at) == hour_start]
+            report_end = hour_start + timedelta(hours=1)
+            if source == "backfill":
+                report_start = datetime.combine(hour_start.date(), dt_time.min)
+                matching = [
+                    row for row in rows
+                    if row.warehouse.casefold() == warehouse.casefold()
+                    and report_start <= row.operated_at < report_end
+                ]
+                replace_hours = []
+                hour = report_start
+                while hour <= hour_start:
+                    replace_hours.append((warehouse, hour))
+                    hour += timedelta(hours=1)
+            else:
+                matching = [
+                    row for row in rows
+                    if row.warehouse.casefold() == warehouse.casefold()
+                    and _hour_start(row.operated_at) == hour_start
+                ]
+                replace_hours = [(warehouse, hour_start)]
             self.store.replace_report_rows(
                 matching,
-                [(warehouse, hour_start)],
+                replace_hours,
                 task_id=str(result["result"].get("task_id", "")),
             )
+            if source == "backfill":
+                self.store.mark_daily_backfill(warehouse, hour_start.date(), str(result["result"].get("task_id", "")))
             self.refresh_hourly()
-            self.status.setText(f"Đã lưu {hour_start:%d/%m %H}:00 · {len(matching)} dòng · {result['result'].get('task_id') or 'Report Center'}")
+            if source == "backfill":
+                self.status.setText(f"Đã đồng bộ dữ liệu từ 00:00 đến {report_end:%H}:00 · {len(matching)} dòng")
+            else:
+                self.status.setText(f"Đã lưu {hour_start:%d/%m %H}:00 · {len(matching)} dòng · {result['result'].get('task_id') or 'Report Center'}")
             if self.tabs.currentIndex() == 1:
                 self.run_search()
-            if source == "backfill":
-                QTimer.singleShot(250, self._continue_backfill)
         except Exception as exc:
-            if source == "backfill":
-                self.backfill_queue.clear()
-                self.backfill_active = False
             self.status.setText("Không đọc được report vừa tải")
             QMessageBox.critical(self, "Không đọc được report", str(exc))
 
