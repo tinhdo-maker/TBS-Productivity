@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TBS Productivity · Bản xem trước</title>
+  <style>
+    :root{font-family:Segoe UI,Arial,sans-serif;color:#e7edf8;background:#0d1426}*{box-sizing:border-box}body{margin:0}.app{display:flex;min-height:100vh}.side{width:210px;background:#081022;padding:22px 14px;border-right:1px solid #263653;display:flex;flex-direction:column;gap:14px}.brand{font-size:20px;font-weight:700;margin:2px 8px 25px}.nav{padding:13px 12px;border:0;background:none;color:#b4c2d8;text-align:left;border-radius:8px;font-size:14px}.nav.active{background:#164b8e;color:white}.side .local{margin-top:auto;color:#8191aa;font-size:12px;padding:8px}.main{min-width:0;flex:1;padding:20px 22px}.top{display:flex;align-items:center;justify-content:space-between;gap:18px}.title{margin:0;font-size:24px}.sub{color:#91a0b7;margin:5px 0 0}.status{background:#14213a;border:1px solid #29425b;border-radius:8px;padding:9px 13px;color:#a8d7c2}.bar{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:18px 0}.select,.input{background:#121d34;border:1px solid #2b3d59;border-radius:6px;padding:9px 11px;color:#e8eef8}.btn{border:1px solid #2a3d5a;border-radius:6px;padding:10px 13px;color:#e9eff9;background:#192743;cursor:pointer}.btn.primary{background:#f17818;border-color:#f17818;color:white;font-weight:700}.btn:hover{filter:brightness(1.1)}.tabs{display:flex;gap:4px;border-bottom:1px solid #2a3b57}.tab{padding:11px 15px;background:#14213a;color:#aebed5;border:0;cursor:pointer}.tab.active{color:#fff;background:#1d3761;border-bottom:2px solid #f49a32}.panel{padding-top:16px}.card{padding:12px;background:#121d34;border:1px solid #293c5a;border-radius:8px;color:#c2cde0;margin:12px 0}.tablewrap{overflow:auto;max-height:calc(100vh - 300px);border:1px solid #293a56;border-radius:6px}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:13px}th{position:sticky;top:0;background:#1a2a47;color:#e0e7f2;padding:10px 9px;text-align:center;border-right:1px solid #2b3b57}td{padding:10px 9px;border-top:1px solid #293a56;text-align:center}td:first-child,th:first-child{text-align:left;position:sticky;left:0;z-index:1;background:#182640}tr:nth-child(even) td{background:#15213a}tr:nth-child(even) td:first-child{background:#1a2a47}.accent{color:#ffaf54;font-weight:700}.muted{color:#8897ad}.searchgrid{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end}.field label{display:block;color:#9dabc2;font-size:12px;margin-bottom:6px}.summary{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}.kpi{background:#121d34;border:1px solid #293c5a;border-radius:8px;padding:12px 15px;min-width:150px}.kpi strong{display:block;font-size:20px;color:#fff;margin-top:4px}.hidden{display:none}.notice{font-size:12px;color:#91a0b7;margin-top:13px}@media(max-width:800px){.side{width:160px}.main{padding:15px}.searchgrid{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside class="side"><div class="brand">▣ TBS<br>　 Productivity</div><button class="nav active" data-tab="hour">◷　Theo giờ</button><button class="nav" data-tab="search">⌕　Tra cứu Putter</button><div class="local">Lịch sử lưu trên máy này</div></aside>
+  <main class="main">
+    <div class="top"><div><h1 class="title">Putter productivity</h1><div class="sub">Trouble Shoot · Productivity theo Last Operate Time</div></div><div class="status">●　Demo giao diện · chưa kết nối WMS</div></div>
+    <div class="bar"><span>Kho</span><select class="select"><option>VNN (demo)</option><option>VNNL</option></select><button class="btn primary">Đăng nhập WMS</button><button class="btn">Kéo giờ trước</button><button class="btn">Ops trả reverse</button><button class="btn">Import Excel</button></div>
+    <div class="tabs"><button class="tab active" data-tab="hour">Tracking theo giờ</button><button class="tab" data-tab="search">Tìm Putter / khoảng thời gian</button></div>
+    <section class="panel" id="hour">
+      <div class="bar"><span>Ngày</span><input type="date" class="input" value="2026-12-22"><span class="muted">Mặc định: tất cả operator</span></div>
+      <div class="card">Mỗi ô là Items/giờ. Dấu — nghĩa là không có đủ mốc thời gian để tính. Đây là dữ liệu demo để xem bố cục.</div>
+      <div class="tablewrap"><table><thead><tr><th>Putter</th><script>for(let h=23;h>=0;h--)document.write(`<th>${String(h).padStart(2,'0')}:00</th>`)</script></tr></thead><tbody>
+        <tr><td>Total</td><td class="accent">—</td><td>—</td><td class="accent">420.0</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+        <tr><td>putter.one@demo.local</td><td>—</td><td>—</td><td>420.0</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+        <tr><td>putter.two@demo.local</td><td>—</td><td>—</td><td>315.5</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+      </tbody></table></div>
+    </section>
+    <section class="panel hidden" id="search">
+      <div class="searchgrid"><div class="field"><label>Ngày / giờ bắt đầu</label><input type="datetime-local" class="input" value="2026-12-22T02:00"></div><div class="field"><label>Ngày / giờ kết thúc</label><input type="datetime-local" class="input" value="2026-12-22T04:00"></div><button class="btn primary" onclick="document.getElementById('result').classList.remove('hidden')">Search</button></div>
+      <div class="bar"><div class="field" style="flex:1"><label>Ops ID / email (mỗi dòng một người)</label><input class="input" style="width:100%" placeholder="Để trống để xem tất cả operator"></div></div>
+      <div class="summary"><div class="kpi">Putter<strong>1</strong></div><div class="kpi">Items<strong>63</strong></div><div class="kpi">Thời gian đo<strong>15m</strong></div><div class="kpi">Productivity<strong>252.0 / giờ</strong></div></div>
+      <div id="result" class="hidden"><div class="card">Ví dụ demo: Task từ 02:50–03:05 được chia 10 phút ở 02:00 và 5 phút ở 03:00. Tổng giai đoạn lấy Items ÷ tổng thời gian đo.</div><h3>Tổng hợp theo Putter</h3><div class="tablewrap"><table><thead><tr><th>Putter</th><th>Items</th><th>Thời gian đo</th><th>Productivity (Items/giờ)</th></tr></thead><tbody><tr><td>putter.one@demo.local</td><td>63</td><td>15m</td><td class="accent">252.0</td></tr></tbody></table></div><h3>Chi tiết từng khung giờ</h3><div class="tablewrap"><table><thead><tr><th>Putter</th><th>Khung giờ</th><th>Items</th><th>Thời gian đo</th><th>Productivity (Items/giờ)</th></tr></thead><tbody><tr><td>putter.one@demo.local</td><td>22/12 02:00</td><td>42</td><td>10m</td><td class="accent">252.0</td></tr><tr><td>putter.one@demo.local</td><td>22/12 03:00</td><td>21</td><td>5m</td><td class="accent">252.0</td></tr></tbody></table></div></div>
+    </section>
+    <div class="notice">Bản xem trước tĩnh · app desktop đầy đủ cần đăng nhập WMS và dữ liệu export thực tế.</div>
+  </main>
+</div>
+<script>
+function activate(name){document.querySelectorAll('.nav,.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));document.querySelectorAll('.panel').forEach(x=>x.classList.toggle('hidden',x.id!==name))}
+document.querySelectorAll('[data-tab]').forEach(x=>x.addEventListener('click',()=>activate(x.dataset.tab)));
+</script>
+</body></html>

@@ -1,0 +1,1127 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import queue
+import sqlite3
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, time as dt_time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Callable, Iterable
+
+from openpyxl import load_workbook
+from PySide6.QtCore import QDate, QDateTime, QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDateEdit,
+    QDateTimeEdit,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QPlainTextEdit,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+APP_NAME = "TBSProductivity"
+APP_VERSION = "0.1.0"
+REPO = "tinhdo-maker/TBS-Productivity"
+WMS_URL = "https://wms.ssc.shopee.vn"
+WMS_API = f"{WMS_URL}/api/v2/apps"
+REMINDER_HOURS = (7, 13, 22)
+HCMC = timezone(timedelta(hours=7))
+
+
+@dataclass(frozen=True)
+class OperationRow:
+    warehouse: str
+    task_id: str
+    operator_email: str
+    operated_at: datetime
+    actual_qty: float
+
+
+@dataclass(frozen=True)
+class HourMetric:
+    warehouse: str
+    operator_email: str
+    hour_start: datetime
+    actual_qty: float
+    active_seconds: int
+
+    @property
+    def rate(self) -> float | None:
+        if self.active_seconds <= 0:
+            return None
+        return self.actual_qty / (self.active_seconds / 3600)
+
+
+def _as_datetime(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    if isinstance(value, date):
+        return datetime.combine(value, dt_time.min)
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%d/%m/%Y %H:%M:%S"):
+            try:
+                return datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+    return None
+
+
+def _as_qty(value: object) -> float:
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, str):
+        value = value.strip().replace(",", "")
+    try:
+        return float(Decimal(str(value)))
+    except (InvalidOperation, ValueError):
+        return 0.0
+
+
+def parse_report(source: str | Path | io.BytesIO) -> list[OperationRow]:
+    """Read the WMS export rows needed for hourly productivity."""
+    workbook = load_workbook(source, read_only=True, data_only=True)
+    required = {"whs", "task id", "actual qty", "last operator", "last operate time"}
+    found: list[OperationRow] = []
+    selected = False
+    try:
+        for worksheet in workbook.worksheets:
+            worksheet.reset_dimensions()
+            iterator = worksheet.iter_rows(values_only=True)
+            header = next(iterator, None)
+            if not header:
+                continue
+            columns = {
+                str(value).strip().casefold(): index
+                for index, value in enumerate(header)
+                if value is not None
+            }
+            if not required.issubset(columns):
+                continue
+            selected = True
+            for row in iterator:
+                if not row or all(cell is None for cell in row):
+                    continue
+                operator = str(row[columns["last operator"]] or "").strip()
+                operated_at = _as_datetime(row[columns["last operate time"]])
+                if not operator or operated_at is None:
+                    continue
+                warehouse = str(row[columns["whs"]] or "").strip()
+                task_id = str(row[columns["task id"]] or "").strip()
+                qty = _as_qty(row[columns["actual qty"]])
+                found.append(OperationRow(warehouse, task_id, operator, operated_at, qty))
+            break
+    finally:
+        workbook.close()
+    if not selected:
+        raise ValueError("Không thấy sheet có WHS, Task ID, Actual Qty, Last Operator và Last Operate Time.")
+    return found
+
+
+def _hour_start(value: datetime) -> datetime:
+    return value.replace(minute=0, second=0, microsecond=0)
+
+
+def calculate_metrics(
+    rows: Iterable[OperationRow],
+    range_start: datetime | None = None,
+    range_end: datetime | None = None,
+) -> list[HourMetric]:
+    """Sum items by event hour and measure elapsed time from task/event timestamps.
+
+    Task spans are clipped at hour boundaries. For several task IDs in one hour,
+    their measured intervals are merged with that hour's first-to-last envelope.
+    This lets a task from 02:50 to 03:05 contribute 10 minutes and 5 minutes.
+    """
+    items: dict[tuple[str, str, datetime], float] = defaultdict(float)
+    intervals: dict[tuple[str, str, datetime], list[tuple[datetime, datetime]]] = defaultdict(list)
+    events: dict[tuple[str, str, datetime], list[datetime]] = defaultdict(list)
+    task_times: dict[tuple[str, str, str], list[datetime]] = defaultdict(list)
+
+    for row in rows:
+        hour = _hour_start(row.operated_at)
+        key = (row.warehouse, row.operator_email, hour)
+        in_range = (range_start is None or row.operated_at >= range_start) and (range_end is None or row.operated_at < range_end)
+        if in_range:
+            items[key] += row.actual_qty
+            events[key].append(row.operated_at)
+        if row.task_id:
+            task_times[(row.warehouse, row.operator_email, row.task_id)].append(row.operated_at)
+
+    for (warehouse, operator, hour), stamps in events.items():
+        first, last = min(stamps), max(stamps)
+        if last > first:
+            intervals[(warehouse, operator, hour)].append((first, last))
+
+    for (warehouse, operator, _task_id), stamps in task_times.items():
+        first, last = min(stamps), max(stamps)
+        if last <= first:
+            continue
+        cursor = _hour_start(first)
+        last_hour = _hour_start(last)
+        while cursor <= last_hour:
+            left = max(first, cursor, range_start) if range_start is not None else max(first, cursor)
+            right = min(last, cursor + timedelta(hours=1), range_end) if range_end is not None else min(last, cursor + timedelta(hours=1))
+            if right > left:
+                intervals[(warehouse, operator, cursor)].append((left, right))
+            cursor += timedelta(hours=1)
+
+    metrics: list[HourMetric] = []
+    for key in set(items) | set(intervals):
+        merged: list[list[datetime]] = []
+        for left, right in sorted(intervals.get(key, [])):
+            if not merged or left > merged[-1][1]:
+                merged.append([left, right])
+            elif right > merged[-1][1]:
+                merged[-1][1] = right
+        seconds = sum(int((right - left).total_seconds()) for left, right in merged)
+        metrics.append(HourMetric(key[0], key[1], key[2], items.get(key, 0.0), seconds))
+    return sorted(metrics, key=lambda item: (item.hour_start, item.operator_email.casefold()))
+
+
+def app_data_dir() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    path = base / APP_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+class LocalStore:
+    """Machine-local history; there is no remote or shared database."""
+
+    def __init__(self) -> None:
+        self.path = app_data_dir() / "history.sqlite3"
+        self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def _initialize(self) -> None:
+        with self._connect() as db:
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS operation_rows (
+                    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    warehouse TEXT NOT NULL,
+                    hour_start TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    operator_email TEXT NOT NULL,
+                    operated_at TEXT NOT NULL,
+                    actual_qty REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rows_whs_time ON operation_rows(warehouse, operated_at);
+                CREATE TABLE IF NOT EXISTS watchlist (
+                    warehouse TEXT NOT NULL,
+                    ops_id TEXT NOT NULL,
+                    email TEXT,
+                    PRIMARY KEY (warehouse, ops_id)
+                );
+                CREATE TABLE IF NOT EXISTS reminder_state (
+                    warehouse TEXT NOT NULL,
+                    reminder_key TEXT NOT NULL,
+                    handled_at TEXT NOT NULL,
+                    PRIMARY KEY (warehouse, reminder_key)
+                );
+                CREATE TABLE IF NOT EXISTS scheduled_runs (
+                    warehouse TEXT NOT NULL,
+                    hour_key TEXT NOT NULL,
+                    PRIMARY KEY (warehouse, hour_key)
+                );
+                """
+            )
+
+    def warehouses(self) -> list[str]:
+        with self._connect() as db:
+            rows = db.execute("SELECT DISTINCT warehouse FROM operation_rows WHERE warehouse<>'' ORDER BY warehouse").fetchall()
+        return [row[0] for row in rows]
+
+    def replace_report_rows(
+        self,
+        rows: Iterable[OperationRow],
+        replace_empty_hours: Iterable[tuple[str, datetime]] = (),
+    ) -> tuple[int, set[str]]:
+        grouped: dict[tuple[str, datetime], list[OperationRow]] = defaultdict(list)
+        for row in rows:
+            grouped[(row.warehouse, _hour_start(row.operated_at))].append(row)
+        all_hours = set(grouped) | {(warehouse, _hour_start(hour)) for warehouse, hour in replace_empty_hours}
+        with self._connect() as db:
+            for warehouse, hour in all_hours:
+                values = grouped.get((warehouse, hour), [])
+                hour_key = hour.isoformat(timespec="seconds")
+                db.execute("DELETE FROM operation_rows WHERE warehouse=? AND hour_start=?", (warehouse, hour_key))
+                db.executemany(
+                    "INSERT INTO operation_rows(warehouse,hour_start,task_id,operator_email,operated_at,actual_qty) VALUES(?,?,?,?,?,?)",
+                    [
+                        (r.warehouse, hour_key, r.task_id, r.operator_email, r.operated_at.isoformat(sep=" ", timespec="seconds"), r.actual_qty)
+                        for r in values
+                    ],
+                )
+        return len(all_hours), {warehouse for warehouse, _ in all_hours}
+
+    def metrics(
+        self,
+        warehouse: str,
+        range_start: datetime | None = None,
+        range_end: datetime | None = None,
+    ) -> list[HourMetric]:
+        if not warehouse:
+            return []
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT warehouse,task_id,operator_email,operated_at,actual_qty FROM operation_rows WHERE warehouse=?",
+                (warehouse,),
+            ).fetchall()
+        operations = [
+            OperationRow(r["warehouse"], r["task_id"], r["operator_email"], datetime.fromisoformat(r["operated_at"]), float(r["actual_qty"]))
+            for r in rows
+        ]
+        return calculate_metrics(operations, range_start, range_end)
+
+    def watchlist(self, warehouse: str) -> list[tuple[str, str | None]]:
+        with self._connect() as db:
+            rows = db.execute("SELECT ops_id,email FROM watchlist WHERE warehouse=? ORDER BY ops_id", (warehouse,)).fetchall()
+        return [(r["ops_id"], r["email"]) for r in rows]
+
+    def set_watchlist(self, warehouse: str, ids_to_emails: dict[str, str | None]) -> None:
+        with self._connect() as db:
+            db.execute("DELETE FROM watchlist WHERE warehouse=?", (warehouse,))
+            db.executemany(
+                "INSERT INTO watchlist(warehouse,ops_id,email) VALUES(?,?,?)",
+                [(warehouse, ops_id, email) for ops_id, email in sorted(ids_to_emails.items())],
+            )
+
+    def clear_watchlist(self, warehouse: str) -> None:
+        with self._connect() as db:
+            db.execute("DELETE FROM watchlist WHERE warehouse=?", (warehouse,))
+
+    def reminder_handled(self, warehouse: str, key: str) -> bool:
+        with self._connect() as db:
+            return db.execute("SELECT 1 FROM reminder_state WHERE warehouse=? AND reminder_key=?", (warehouse, key)).fetchone() is not None
+
+    def mark_reminder_handled(self, warehouse: str, key: str) -> None:
+        with self._connect() as db:
+            db.execute("INSERT OR IGNORE INTO reminder_state VALUES(?,?,?)", (warehouse, key, datetime.now().isoformat(timespec="seconds")))
+
+    def scheduled_run_done(self, warehouse: str, hour_key: str) -> bool:
+        with self._connect() as db:
+            return db.execute("SELECT 1 FROM scheduled_runs WHERE warehouse=? AND hour_key=?", (warehouse, hour_key)).fetchone() is not None
+
+    def mark_scheduled_run(self, warehouse: str, hour_key: str) -> None:
+        with self._connect() as db:
+            db.execute("INSERT OR IGNORE INTO scheduled_runs VALUES(?,?)", (warehouse, hour_key))
+
+
+class WmsWorker(QThread):
+    status = Signal(str)
+    warehouse_seen = Signal(str)
+    job_done = Signal(str, object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.profile_dir = app_data_dir() / "chrome-profile"
+        self.jobs: queue.Queue[tuple[str, str, dict]] = queue.Queue()
+        self.stop_flag = threading.Event()
+
+    def submit(self, request_id: str, kind: str, payload: dict) -> None:
+        self.jobs.put((request_id, kind, payload))
+
+    def stop(self) -> None:
+        self.stop_flag.set()
+
+    def run(self) -> None:
+        try:
+            from playwright.sync_api import sync_playwright
+
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            with sync_playwright() as playwright:
+                context = playwright.chromium.launch_persistent_context(
+                    str(self.profile_dir), channel="chrome", headless=False
+                )
+                page = context.pages[0] if context.pages else context.new_page()
+                page.goto(f"{WMS_URL}/v2/reportcenter/reportcenter", wait_until="domcontentloaded", timeout=60_000)
+                self.status.emit("Chrome WMS đang mở. Đăng nhập/chọn kho trong cửa sổ đó.")
+                last_whs = ""
+                while not self.stop_flag.is_set():
+                    try:
+                        for cookie in context.cookies():
+                            if cookie["name"] == "wms_setting_whs_v2" and cookie["value"]:
+                                if cookie["value"] != last_whs:
+                                    last_whs = cookie["value"]
+                                    self.warehouse_seen.emit(last_whs)
+                                break
+                        try:
+                            request_id, kind, payload = self.jobs.get(timeout=1.5)
+                        except queue.Empty:
+                            continue
+                        try:
+                            if kind == "export_hour":
+                                result = self._export_hour(context, payload)
+                            elif kind == "lookup_ops":
+                                result = self._lookup_ops(context, payload)
+                            else:
+                                raise ValueError("Tác vụ WMS không được hỗ trợ.")
+                            self.job_done.emit(request_id, {"ok": True, "result": result})
+                        except Exception as exc:
+                            self.job_done.emit(request_id, {"ok": False, "error": str(exc)})
+                    except Exception as exc:
+                        self.status.emit(f"WMS: {exc}")
+                        time.sleep(2)
+                context.close()
+        except Exception as exc:
+            self.status.emit(f"Không mở được Chrome/WMS: {exc}")
+
+    @staticmethod
+    def _json_response(response) -> dict:
+        if not response.ok:
+            raise RuntimeError(f"WMS trả HTTP {response.status}.")
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise RuntimeError("WMS không trả JSON hợp lệ.") from exc
+        if isinstance(payload, dict) and payload.get("retcode") not in (None, 0, "0"):
+            raise RuntimeError(f"WMS: {payload.get('message', 'yêu cầu thất bại')} (mã {payload.get('retcode')}).")
+        return payload
+
+    def _export_hour(self, context, payload: dict) -> dict:
+        warehouse = str(payload["warehouse"]).strip()
+        active_warehouse = next((c["value"] for c in context.cookies(WMS_URL) if c["name"] == "wms_setting_whs_v2"), "")
+        if active_warehouse and active_warehouse.casefold() != warehouse.casefold():
+            raise RuntimeError(f"Kho trong app là {warehouse}, nhưng WMS đang chọn {active_warehouse}. Hãy chọn cùng một kho trong Chrome.")
+        hour = datetime.fromisoformat(payload["hour_start"])
+        start = hour.replace(tzinfo=HCMC)
+        end = start + timedelta(hours=1)
+        date_from, date_to = int(start.timestamp()), int(end.timestamp())
+        extra_data = {
+            "timeRange": 1,
+            "module": 4,
+            "taskType": 406,
+            "date_range_from": date_from,
+            "date_range_to": date_to,
+        }
+        body = {"export_module": 4, "task_type": 406, "extra_data": json.dumps(extra_data, separators=(",", ":"))}
+        request = context.request
+        headers = {"origin": WMS_URL, "referer": f"{WMS_URL}/v2/reportcenter/reportcenter"}
+        cookies = context.cookies(WMS_URL)
+        csrf = next((c["value"] for c in cookies if c["name"] == "csrftoken"), "")
+        if csrf:
+            headers["x-csrftoken"] = csrf
+        headers["content-type"] = "application/json;charset=UTF-8"
+        created_after = time.time() - 8
+        response = request.post(
+            f"{WMS_API}/basic/reportcenter/create_export_task",
+            data=json.dumps(body, separators=(",", ":")),
+            headers=headers,
+            timeout=30_000,
+        )
+        self._json_response(response)
+
+        list_url = f"{WMS_API}/basic/reportcenter/search_export_task?is_myself=1&pageno=1&count=50"
+        deadline = time.monotonic() + 240
+        task = None
+        while time.monotonic() < deadline:
+            payload_json = self._json_response(request.get(list_url, headers=headers, timeout=30_000))
+            data = payload_json.get("data", {}) if isinstance(payload_json, dict) else {}
+            candidates = data.get("list", []) if isinstance(data, dict) else []
+            if isinstance(candidates, list):
+                ordered = sorted(candidates, key=lambda item: self._epoch(item.get("ctime", item.get("create_time", 0))), reverse=True)
+                for candidate in ordered:
+                    created = self._epoch(candidate.get("ctime", candidate.get("create_time", 0)))
+                    module = str(candidate.get("export_module", candidate.get("module", ""))).casefold()
+                    task_type = str(candidate.get("task_type", candidate.get("taskType", ""))).casefold()
+                    match_module = not module or module in ("4", "inventory management", "inventory  management")
+                    match_type = not task_type or task_type in ("406", "rack transfer order", "rack  transfer  order")
+                    if created >= created_after and match_module and match_type:
+                        task = candidate
+                        break
+            if task:
+                link = self._download_link(task)
+                status = str(task.get("task_status", task.get("status", ""))).casefold()
+                progress = str(task.get("processed_percentage", task.get("progress", ""))).replace("%", "")
+                is_done = status in ("2", "done", "completed", "success", "finished")
+                try:
+                    is_done = is_done or float(progress) >= 100
+                except (TypeError, ValueError):
+                    pass
+                if link and is_done:
+                    download = request.get(link, timeout=120_000)
+                    if not download.ok:
+                        raise RuntimeError(f"WMS download trả HTTP {download.status}.")
+                    return {"xlsx": download.body(), "task_id": str(task.get("task_id", "")), "warehouse": warehouse}
+            time.sleep(4)
+        raise TimeoutError("Chưa thấy file Rack Transfer Order hoàn tất sau 4 phút. Hãy xem Report Center trong Chrome.")
+
+    @staticmethod
+    def _epoch(value: object) -> float:
+        if isinstance(value, (int, float)):
+            number = float(value)
+            return number / 1000 if number > 100_000_000_000 else number
+        try:
+            text = str(value).strip()
+            if text.isdigit():
+                number = float(text)
+                return number / 1000 if number > 100_000_000_000 else number
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=HCMC)
+            return parsed.timestamp()
+        except (ValueError, TypeError):
+            return 0
+
+    @staticmethod
+    def _download_link(task: dict) -> str:
+        for key in ("download_link", "download_url", "file_url", "export_file_url", "url"):
+            value = task.get(key)
+            if isinstance(value, str) and value.startswith("https://"):
+                return value
+        return ""
+
+    def _lookup_ops(self, context, payload: dict) -> dict[str, str | None]:
+        warehouse = str(payload["warehouse"]).strip()
+        active_warehouse = next((c["value"] for c in context.cookies(WMS_URL) if c["name"] == "wms_setting_whs_v2"), "")
+        if active_warehouse and active_warehouse.casefold() != warehouse.casefold():
+            raise RuntimeError(f"Kho trong app là {warehouse}, nhưng WMS đang chọn {active_warehouse}. Hãy chọn cùng một kho trong Chrome.")
+        found: dict[str, str | None] = {}
+        headers = {"origin": WMS_URL, "referer": f"{WMS_URL}/"}
+        for ops_id in payload["ops_ids"]:
+            ops_id = str(ops_id).strip()
+            if "@" in ops_id:
+                found[ops_id] = ops_id.casefold()
+                continue
+            response = context.request.post(
+                f"{WMS_API}/labor/staff/search_staff_v2",
+                data=json.dumps({
+                    "wms_user_id_list_str": ops_id,
+                    "reporting_warehouse": warehouse,
+                    "order_by_ctime": 2,
+                    "pageno": 1,
+                    "count": 20,
+                }, separators=(",", ":")),
+                headers={**headers, "content-type": "application/json;charset=UTF-8"},
+                timeout=30_000,
+            )
+            result = self._json_response(response).get("data", {})
+            staff = result.get("list", []) if isinstance(result, dict) else []
+            email = next((str(person.get("staff_email", "")).strip().casefold() for person in staff if person.get("staff_email")), None)
+            found[ops_id] = email
+        return found
+
+
+class VersionWorker(QThread):
+    result = Signal(str)
+
+    def run(self) -> None:
+        try:
+            url = f"https://api.github.com/repos/{REPO}/releases/latest"
+            req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": APP_NAME})
+            with urllib.request.urlopen(req, timeout=8) as response:
+                release = json.loads(response.read().decode("utf-8"))
+            latest = str(release.get("tag_name", "")).lstrip("v")
+            def version_key(value: str) -> tuple[int, ...]:
+                try:
+                    return tuple(int(part) for part in value.split(".") if part.isdigit())
+                except ValueError:
+                    return ()
+            if latest and version_key(latest) > version_key(APP_VERSION):
+                self.result.emit(f"Có bản mới v{latest}; hãy xem trang Releases trên GitHub.")
+        except Exception:
+            self.result.emit("")
+
+
+class WatchlistDialog(QDialog):
+    def __init__(self, parent: QWidget, existing: Iterable[tuple[str, str | None]]) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Ops trả reverse")
+        self.resize(430, 370)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Nhập Ops ID, mỗi dòng một người. Có thể dán nhiều ID cùng lúc."))
+        self.ids = QPlainTextEdit()
+        self.ids.setPlaceholderText("959784\n959785")
+        self.ids.setPlainText("\n".join(ops_id for ops_id, _ in existing))
+        layout.addWidget(self.ids)
+        note = QLabel("Khi lưu, app sẽ tra email trong kho đang chọn. Bấm Hủy ở nhắc giờ sẽ xóa list cũ và hiện tất cả operator.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def ops_ids(self) -> list[str]:
+        return list(dict.fromkeys(line.strip() for line in self.ids.toPlainText().splitlines() if line.strip()))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.store = LocalStore()
+        self.worker: WmsWorker | None = None
+        self.pending: dict[str, Callable[[dict], None]] = {}
+        self.fetching = False
+        self.setWindowTitle("Putter Trouble Shoot Productivity")
+        self.resize(1460, 850)
+        icon_path = Path(__file__).resolve().parent / "assets" / "tbs-productivity.ico"
+        if icon_path.exists():
+            self.setWindowIcon(QIcon(str(icon_path)))
+        self._build_ui()
+        self.refresh_warehouses()
+        self.refresh_hourly()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._clock_tick)
+        self.timer.start(20_000)
+        self._clock_tick()
+        self.version_worker = VersionWorker(self)
+        self.version_worker.result.connect(self._version_notice)
+        self.version_worker.start()
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root.setObjectName("root")
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        sidebar = QVBoxLayout()
+        sidebar.setContentsMargins(18, 20, 14, 18)
+        brand = QLabel("▣  TBS\n     Productivity")
+        brand.setObjectName("brand")
+        sidebar.addWidget(brand)
+        sidebar.addSpacing(24)
+        self.nav_hour = QPushButton("◷   Theo giờ")
+        self.nav_search = QPushButton("⌕   Tra cứu Putter")
+        for button in (self.nav_hour, self.nav_search):
+            button.setCheckable(True)
+            button.setObjectName("nav")
+            sidebar.addWidget(button)
+        sidebar.addStretch(1)
+        sidebar.addWidget(QLabel("Lịch sử lưu trên máy này"))
+        sidebar_widget = QWidget()
+        sidebar_widget.setObjectName("sidebar")
+        sidebar_widget.setLayout(sidebar)
+        sidebar_widget.setFixedWidth(205)
+        outer.addWidget(sidebar_widget)
+
+        content = QVBoxLayout()
+        content.setContentsMargins(22, 18, 22, 18)
+        content.setSpacing(12)
+        heading = QHBoxLayout()
+        titles = QVBoxLayout()
+        title = QLabel("Putter productivity")
+        title.setObjectName("title")
+        subtitle = QLabel("Trouble Shoot · Productivity theo Last Operate Time")
+        subtitle.setObjectName("subtitle")
+        titles.addWidget(title)
+        titles.addWidget(subtitle)
+        heading.addLayout(titles)
+        heading.addStretch(1)
+        self.status = QLabel("WMS chưa kết nối")
+        self.status.setObjectName("status")
+        heading.addWidget(self.status)
+        content.addLayout(heading)
+
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(QLabel("Kho"))
+        self.warehouse = QComboBox()
+        self.warehouse.setEditable(True)
+        self.warehouse.setMinimumWidth(105)
+        self.warehouse.currentTextChanged.connect(self.refresh_hourly)
+        self.warehouse.currentTextChanged.connect(self.refresh_search_if_ready)
+        toolbar.addWidget(self.warehouse)
+        self.connect_button = QPushButton("Đăng nhập WMS")
+        self.connect_button.setObjectName("primary")
+        self.connect_button.clicked.connect(self.open_wms)
+        toolbar.addWidget(self.connect_button)
+        self.fetch_button = QPushButton("Kéo giờ trước")
+        self.fetch_button.clicked.connect(lambda: self.fetch_previous_hour(manual=True))
+        toolbar.addWidget(self.fetch_button)
+        self.watch_button = QPushButton("Ops trả reverse")
+        self.watch_button.clicked.connect(self.edit_watchlist)
+        toolbar.addWidget(self.watch_button)
+        self.import_button = QPushButton("Import Excel")
+        self.import_button.clicked.connect(self.import_report)
+        toolbar.addWidget(self.import_button)
+        toolbar.addStretch(1)
+        content.addLayout(toolbar)
+
+        self.tabs = QTabWidget()
+        self.hour_tab = QWidget()
+        self.search_tab = QWidget()
+        self.tabs.addTab(self.hour_tab, "Tracking theo giờ")
+        self.tabs.addTab(self.search_tab, "Tìm Putter / khoảng thời gian")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self._build_hour_tab()
+        self._build_search_tab()
+        content.addWidget(self.tabs, 1)
+        outer.addLayout(content, 1)
+        self.setCentralWidget(root)
+        self.setStyleSheet(self._stylesheet())
+        self.nav_hour.clicked.connect(lambda: self.tabs.setCurrentIndex(0))
+        self.nav_search.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        self.nav_hour.setChecked(True)
+
+    def _build_hour_tab(self) -> None:
+        layout = QVBoxLayout(self.hour_tab)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Ngày"))
+        self.day = QDateEdit(QDate.currentDate())
+        self.day.setCalendarPopup(True)
+        self.day.dateChanged.connect(self.refresh_hourly)
+        row.addWidget(self.day)
+        row.addStretch(1)
+        self.watch_hint = QLabel("Mặc định: tất cả operator")
+        self.watch_hint.setObjectName("hint")
+        row.addWidget(self.watch_hint)
+        layout.addLayout(row)
+        caption = QLabel("Mỗi ô là Items/giờ = Actual Qty của giờ ÷ thời gian đo được trong giờ. Dấu —: không có đủ mốc thời gian.")
+        caption.setObjectName("card")
+        caption.setWordWrap(True)
+        layout.addWidget(caption)
+        self.hour_table = QTableWidget()
+        self.hour_table.setColumnCount(25)
+        self.hour_table.setHorizontalHeaderLabels(["Putter"] + [f"{hour:02d}:00" for hour in range(23, -1, -1)])
+        self.hour_table.verticalHeader().setVisible(False)
+        self.hour_table.setAlternatingRowColors(True)
+        self.hour_table.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
+        self.hour_table.horizontalHeader().setDefaultSectionSize(84)
+        self.hour_table.setColumnWidth(0, 270)
+        layout.addWidget(self.hour_table, 1)
+
+    def _build_search_tab(self) -> None:
+        layout = QVBoxLayout(self.search_tab)
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Chế độ"))
+        self.search_mode = QComboBox()
+        self.search_mode.addItems(["Ngày", "Khoảng giờ"])
+        self.search_mode.currentTextChanged.connect(self._search_mode_changed)
+        controls.addWidget(self.search_mode)
+        controls.addWidget(QLabel("Từ"))
+        self.search_start = QDateTimeEdit(QDateTime.currentDateTime().addDays(-1))
+        self.search_start.setCalendarPopup(True)
+        self.search_start.setDisplayFormat("dd/MM/yyyy HH:mm")
+        controls.addWidget(self.search_start)
+        controls.addWidget(QLabel("Đến"))
+        self.search_end = QDateTimeEdit(QDateTime.currentDateTime())
+        self.search_end.setCalendarPopup(True)
+        self.search_end.setDisplayFormat("dd/MM/yyyy HH:mm")
+        controls.addWidget(self.search_end)
+        layout.addLayout(controls)
+        ids_row = QHBoxLayout()
+        ids_row.addWidget(QLabel("Ops ID / email (ngăn cách bằng dấu phẩy)"))
+        self.search_ids = QLineEdit()
+        self.search_ids.setPlaceholderText("Để trống để xem tất cả operator")
+        ids_row.addWidget(self.search_ids, 1)
+        self.search_button = QPushButton("Search")
+        self.search_button.setObjectName("primary")
+        self.search_button.clicked.connect(self.run_search)
+        ids_row.addWidget(self.search_button)
+        layout.addLayout(ids_row)
+        self.search_summary = QLabel("Chọn khoảng thời gian và bấm Search.")
+        self.search_summary.setObjectName("card")
+        self.search_summary.setWordWrap(True)
+        layout.addWidget(self.search_summary)
+        layout.addWidget(QLabel("Tổng hợp theo Putter"))
+        self.summary_table = QTableWidget()
+        self.summary_table.setColumnCount(4)
+        self.summary_table.setHorizontalHeaderLabels(["Putter", "Items", "Thời gian đo được", "Productivity (Items/giờ)"])
+        self.summary_table.verticalHeader().setVisible(False)
+        self.summary_table.horizontalHeader().setStretchLastSection(True)
+        self.summary_table.setMaximumHeight(220)
+        layout.addWidget(self.summary_table)
+        layout.addWidget(QLabel("Chi tiết từng khung giờ"))
+        self.detail_table = QTableWidget()
+        self.detail_table.setColumnCount(5)
+        self.detail_table.setHorizontalHeaderLabels(["Putter", "Khung giờ", "Items", "Thời gian đo được", "Productivity (Items/giờ)"])
+        self.detail_table.verticalHeader().setVisible(False)
+        self.detail_table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.detail_table, 1)
+
+    @staticmethod
+    def _stylesheet() -> str:
+        return """
+        QWidget#root { background:#0D1426; color:#E7EDF8; font: 12px 'Segoe UI'; }
+        QWidget#sidebar { background:#081022; border-right:1px solid #263653; }
+        QLabel#brand { color:#F7F9FD; font-size:19px; font-weight:700; }
+        QLabel#title { color:#F7F9FD; font-size:22px; font-weight:700; }
+        QLabel#subtitle { color:#9DABC2; font-size:12px; }
+        QLabel#status { background:#14213A; color:#A8D7C2; border:1px solid #29425B; border-radius:8px; padding:8px 12px; }
+        QLabel#hint { color:#AFC0D9; }
+        QLabel#card { background:#121D34; border:1px solid #293C5A; border-radius:8px; padding:10px; color:#C2CDE0; }
+        QPushButton { background:#192743; color:#E9EFF9; border:1px solid #2A3D5A; border-radius:6px; padding:8px 12px; }
+        QPushButton:hover { border-color:#F49A32; }
+        QPushButton#primary { background:#F17818; color:#FFFFFF; border:0; font-weight:700; }
+        QPushButton#nav { text-align:left; padding:12px; border:0; background:transparent; }
+        QPushButton#nav:checked { background:#164B8E; border-radius:8px; color:#FFFFFF; }
+        QComboBox,QDateEdit,QDateTimeEdit,QLineEdit,QPlainTextEdit { background:#121D34; color:#E8EEF8; border:1px solid #2B3D59; border-radius:5px; padding:7px; }
+        QTabWidget::pane { border:1px solid #2A3B57; border-radius:6px; }
+        QTabBar::tab { background:#14213A; color:#AFC0D9; padding:9px 14px; margin-right:3px; }
+        QTabBar::tab:selected { color:#FFFFFF; background:#1D3761; border-bottom:2px solid #F49A32; }
+        QTableWidget { background:#111B30; alternate-background-color:#15213A; gridline-color:#293A56; border:1px solid #293A56; }
+        QHeaderView::section { background:#1A2A47; color:#E0E7F2; border:0; border-right:1px solid #2B3B57; border-bottom:1px solid #2B3B57; padding:8px 5px; font-weight:600; }
+        QTableWidget::item { padding:5px; }
+        """
+
+    def _tab_changed(self, index: int) -> None:
+        self.nav_hour.setChecked(index == 0)
+        self.nav_search.setChecked(index == 1)
+
+    def _search_mode_changed(self, mode: str) -> None:
+        is_day = mode == "Ngày"
+        self.search_start.setDisplayFormat("dd/MM/yyyy" if is_day else "dd/MM/yyyy HH:mm")
+        self.search_end.setDisplayFormat("dd/MM/yyyy" if is_day else "dd/MM/yyyy HH:mm")
+
+    def selected_warehouse(self) -> str:
+        return self.warehouse.currentText().strip().upper()
+
+    def refresh_warehouses(self) -> None:
+        current = self.selected_warehouse()
+        values = self.store.warehouses()
+        self.warehouse.blockSignals(True)
+        self.warehouse.clear()
+        self.warehouse.addItems(values)
+        if current:
+            self.warehouse.setCurrentText(current)
+        elif values:
+            self.warehouse.setCurrentText(values[0])
+        self.warehouse.blockSignals(False)
+
+    def _active_filter(self, warehouse: str) -> set[str] | None:
+        rows = self.store.watchlist(warehouse)
+        if not rows:
+            return None
+        emails = {email.casefold() for _, email in rows if email}
+        return emails if len(emails) == len(rows) else None
+
+    def refresh_hourly(self, *_args) -> None:
+        warehouse = self.selected_warehouse()
+        selected_date = self.day.date().toPython()
+        metrics = [m for m in self.store.metrics(warehouse) if m.hour_start.date() == selected_date]
+        email_filter = self._active_filter(warehouse)
+        if email_filter is not None:
+            metrics = [m for m in metrics if m.operator_email.casefold() in email_filter]
+        watchlist = self.store.watchlist(warehouse) if warehouse else []
+        if watchlist and email_filter is None:
+            self.watch_hint.setText("Ops ID chưa map được email · đang hiện tất cả operator")
+        elif watchlist:
+            self.watch_hint.setText(f"Đang lọc {len(email_filter or ())} Putter theo Ops ID")
+        else:
+            self.watch_hint.setText("Mặc định: tất cả operator")
+        by_operator = {m.operator_email: {m.hour_start.hour: m for m in metrics} for m in metrics}
+        operators = sorted(by_operator, key=lambda op: (-sum(m.actual_qty for m in by_operator[op].values()), op.casefold()))
+        self.hour_table.setRowCount(len(operators) + 1)
+        total_item = QTableWidgetItem("Total")
+        total_item.setForeground(QColor("#F6A344"))
+        total_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        self.hour_table.setItem(0, 0, total_item)
+        for col, hour in enumerate(range(23, -1, -1), 1):
+            hour_metrics = [by_operator[op].get(hour) for op in operators]
+            items = sum(m.actual_qty for m in hour_metrics if m)
+            seconds = sum(m.active_seconds for m in hour_metrics if m)
+            value = items / (seconds / 3600) if seconds else None
+            self._put(self.hour_table, 0, col, self._rate(value), center=True, accent=True)
+        for row_index, operator in enumerate(operators, 1):
+            self._put(self.hour_table, row_index, 0, operator)
+            for col, hour in enumerate(range(23, -1, -1), 1):
+                metric = by_operator[operator].get(hour)
+                self._put(self.hour_table, row_index, col, self._rate(metric.rate) if metric else "—", center=True)
+        self.hour_table.resizeRowsToContents()
+
+    def run_search(self) -> None:
+        warehouse = self.selected_warehouse()
+        if not warehouse:
+            QMessageBox.information(self, "Chọn kho", "Chọn kho WMS trước khi tra cứu.")
+            return
+        start, end = self._search_bounds()
+        if end <= start:
+            QMessageBox.information(self, "Khoảng thời gian", "Thời điểm Đến cần sau thời điểm Từ.")
+            return
+        raw_ids = [part.strip() for part in self.search_ids.text().split(",") if part.strip()]
+        if raw_ids and any("@" not in value for value in raw_ids):
+            self.search_summary.setText("Đang tra Ops ID thành email trong WMS...")
+            self._lookup_ids(raw_ids, warehouse, lambda mapping: self._finish_search(warehouse, start, end, mapping))
+        else:
+            mapping = {value: value.casefold() for value in raw_ids}
+            self._finish_search(warehouse, start, end, mapping)
+
+    def _search_bounds(self) -> tuple[datetime, datetime]:
+        if self.search_mode.currentText() == "Ngày":
+            start_day = self.search_start.date().toPython()
+            end_day = self.search_end.date().toPython()
+            if end_day < start_day:
+                return datetime.combine(start_day, dt_time.min), datetime.combine(start_day, dt_time.min)
+            return datetime.combine(start_day, dt_time.min), datetime.combine(end_day + timedelta(days=1), dt_time.min)
+        start = self.search_start.dateTime().toPython().replace(tzinfo=None)
+        end = self.search_end.dateTime().toPython().replace(tzinfo=None)
+        return start, end
+
+    def _finish_search(self, warehouse: str, start: datetime, end: datetime, mapping: dict[str, str | None]) -> None:
+        wanted = {email.casefold() for email in mapping.values() if email}
+        metrics = [
+            m for m in self.store.metrics(warehouse, start, end)
+            if m.hour_start < end and m.hour_start + timedelta(hours=1) > start
+            and (not mapping or m.operator_email.casefold() in wanted)
+        ]
+        grouped: dict[str, list[HourMetric]] = defaultdict(list)
+        for metric in metrics:
+            grouped[metric.operator_email].append(metric)
+        self.summary_table.setRowCount(len(grouped))
+        for row_index, operator in enumerate(sorted(grouped, key=str.casefold)):
+            values = grouped[operator]
+            items = sum(m.actual_qty for m in values)
+            seconds = sum(m.active_seconds for m in values)
+            rate = items / (seconds / 3600) if seconds else None
+            self._put(self.summary_table, row_index, 0, operator)
+            self._put(self.summary_table, row_index, 1, self._qty(items), center=True)
+            self._put(self.summary_table, row_index, 2, self._duration(seconds), center=True)
+            self._put(self.summary_table, row_index, 3, self._rate(rate), center=True, accent=True)
+        detail = sorted(metrics, key=lambda m: (m.operator_email.casefold(), m.hour_start))
+        self.detail_table.setRowCount(len(detail))
+        for index, metric in enumerate(detail):
+            self._put(self.detail_table, index, 0, metric.operator_email)
+            self._put(self.detail_table, index, 1, metric.hour_start.strftime("%d/%m %H:00"))
+            self._put(self.detail_table, index, 2, self._qty(metric.actual_qty), center=True)
+            self._put(self.detail_table, index, 3, self._duration(metric.active_seconds), center=True)
+            self._put(self.detail_table, index, 4, self._rate(metric.rate), center=True, accent=True)
+        unknown = [ops_id for ops_id, email in mapping.items() if not email]
+        prefix = f"Không map được: {', '.join(unknown)} · " if unknown else ""
+        total_items = sum(m.actual_qty for m in metrics)
+        total_seconds = sum(m.active_seconds for m in metrics)
+        overall = total_items / (total_seconds / 3600) if total_seconds else None
+        self.search_summary.setText(
+            f"{prefix}{len(grouped)} Putter · {self._qty(total_items)} Items · {self._duration(total_seconds)} đo được · "
+            f"Tổng Productivity: {self._rate(overall)} Items/giờ. Khoảng {start:%d/%m/%Y %H:%M} – {end:%d/%m/%Y %H:%M}."
+        )
+
+    def refresh_search_if_ready(self, *_args) -> None:
+        if self.tabs.currentIndex() == 1 and self.summary_table.rowCount():
+            self.run_search()
+
+    def edit_watchlist(self) -> None:
+        warehouse = self.selected_warehouse()
+        if not warehouse:
+            QMessageBox.information(self, "Chọn kho", "Chọn kho trước khi nhập Ops ID.")
+            return
+        dialog = WatchlistDialog(self, self.store.watchlist(warehouse))
+        if dialog.exec() == QDialog.Accepted:
+            ids = dialog.ops_ids()
+            if not ids:
+                self.store.clear_watchlist(warehouse)
+                self.refresh_hourly()
+                return
+            self.status.setText("Đang tra Ops ID...")
+            self._lookup_ids(ids, warehouse, lambda mapping: self._save_watchlist(warehouse, mapping))
+
+    def _lookup_ids(self, ops_ids: list[str], warehouse: str, callback: Callable[[dict], None]) -> None:
+        if not self.worker or not self.worker.isRunning():
+            QMessageBox.information(self, "WMS chưa kết nối", "Bấm Đăng nhập WMS, đăng nhập/chọn kho rồi thử lại.")
+            return
+        request_id = str(uuid.uuid4())
+        self.pending[request_id] = lambda result: callback(result.get("result", {})) if result.get("ok") else self._show_worker_error(result)
+        self.worker.submit(request_id, "lookup_ops", {"warehouse": warehouse, "ops_ids": ops_ids})
+
+    def _save_watchlist(self, warehouse: str, mapping: dict[str, str | None]) -> None:
+        self.store.set_watchlist(warehouse, mapping)
+        mapped = sum(1 for email in mapping.values() if email)
+        self.status.setText(f"Đã map {mapped}/{len(mapping)} Ops ID")
+        self.refresh_hourly()
+        if self.tabs.currentIndex() == 1:
+            self.run_search()
+
+    def import_report(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Chọn WMS Rack Transfer Order report", "", "Excel files (*.xlsx)")
+        if not path:
+            return
+        try:
+            rows = parse_report(path)
+            hours, warehouses = self.store.replace_report_rows(rows)
+            self.refresh_warehouses()
+            if len(warehouses) == 1:
+                self.warehouse.setCurrentText(next(iter(warehouses)))
+            self.refresh_hourly()
+            QMessageBox.information(self, "Đã nạp report", f"Đọc {len(rows)} dòng · cập nhật {hours} khung giờ · kho {', '.join(sorted(warehouses)) or '—'}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Không đọc được report", str(exc))
+
+    def open_wms(self) -> None:
+        if self.worker and self.worker.isRunning():
+            self.status.setText("Chrome WMS đang mở; đăng nhập và chọn kho trong cửa sổ Chrome.")
+            return
+        self.worker = WmsWorker()
+        self.worker.status.connect(self.status.setText)
+        self.worker.warehouse_seen.connect(self._warehouse_seen)
+        self.worker.job_done.connect(self._job_done)
+        self.worker.start()
+
+    def _warehouse_seen(self, warehouse: str) -> None:
+        current = self.selected_warehouse()
+        self.warehouse.setCurrentText(warehouse)
+        self.status.setText(f"WMS kho: {warehouse}" + (" · chọn kho trong Chrome để đổi" if current != warehouse else ""))
+
+    def fetch_previous_hour(self, manual: bool) -> None:
+        warehouse = self.selected_warehouse()
+        if not warehouse:
+            QMessageBox.information(self, "Chọn kho", "Chọn kho WMS trước khi kéo report.")
+            return
+        if not self.worker or not self.worker.isRunning():
+            QMessageBox.information(self, "WMS chưa kết nối", "Bấm Đăng nhập WMS, đăng nhập và chọn kho trước.")
+            return
+        now = datetime.now(HCMC)
+        target = (now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)).replace(tzinfo=None)
+        self._request_export(warehouse, target, manual)
+
+    def _request_export(self, warehouse: str, hour_start: datetime, manual: bool) -> None:
+        if self.fetching:
+            return
+        self.fetching = True
+        self.fetch_button.setEnabled(False)
+        self.status.setText(f"Đang export {hour_start:%d/%m %H}:00–{(hour_start + timedelta(hours=1)):%H}:00…")
+        request_id = str(uuid.uuid4())
+        self.pending[request_id] = lambda result: self._export_done(result, warehouse, hour_start, scheduled=not manual)
+        self.worker.submit(request_id, "export_hour", {"warehouse": warehouse, "hour_start": hour_start.isoformat(timespec="seconds")})
+
+    def _export_done(self, result: dict, warehouse: str, hour_start: datetime, scheduled: bool = False) -> None:
+        self.fetching = False
+        self.fetch_button.setEnabled(True)
+        if not result.get("ok"):
+            self._show_worker_error(result)
+            return
+        try:
+            rows = parse_report(io.BytesIO(result["result"]["xlsx"]))
+            matching = [row for row in rows if row.warehouse.casefold() == warehouse.casefold() and _hour_start(row.operated_at) == hour_start]
+            hours, warehouses = self.store.replace_report_rows(matching, [(warehouse, hour_start)])
+            if scheduled:
+                self.store.mark_scheduled_run(warehouse, hour_start.isoformat(timespec="hours"))
+            self.refresh_hourly()
+            self.status.setText(f"Đã lưu {hour_start:%d/%m %H}:00 · {len(matching)} dòng · {result['result'].get('task_id') or 'Report Center'}")
+            if self.tabs.currentIndex() == 1:
+                self.run_search()
+        except Exception as exc:
+            self.status.setText("Không đọc được report vừa tải")
+            QMessageBox.critical(self, "Không đọc được report", str(exc))
+
+    def _job_done(self, request_id: str, result: dict) -> None:
+        callback = self.pending.pop(request_id, None)
+        if callback:
+            callback(result)
+
+    def _show_worker_error(self, result: dict) -> None:
+        self.status.setText("WMS request thất bại")
+        QMessageBox.warning(self, "WMS request", result.get("error", "Không thể hoàn tất yêu cầu."))
+
+    def _clock_tick(self) -> None:
+        now = datetime.now(HCMC)
+        self._check_reminders(now)
+        if now.minute == 5 and now.second < 25:
+            target = (now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)).replace(tzinfo=None)
+            warehouse = self.selected_warehouse()
+            key = target.isoformat(timespec="hours")
+            if warehouse and self.worker and self.worker.isRunning() and not self.store.scheduled_run_done(warehouse, key):
+                self._request_export(warehouse, target, manual=False)
+
+    def _check_reminders(self, now: datetime) -> None:
+        warehouse = self.selected_warehouse()
+        if not warehouse:
+            return
+        for hour in REMINDER_HOURS:
+            scheduled = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+            if now < scheduled:
+                continue
+            key = scheduled.strftime("%Y-%m-%d-%H")
+            if self.store.reminder_handled(warehouse, key):
+                continue
+            self.store.mark_reminder_handled(warehouse, key)
+            if now < scheduled + timedelta(minutes=2):
+                dialog = WatchlistDialog(self, self.store.watchlist(warehouse))
+                dialog.setWindowTitle(f"Ops trả reverse · nhắc {hour:02d}:00")
+                if dialog.exec() == QDialog.Accepted:
+                    ids = dialog.ops_ids()
+                    if ids and self.worker and self.worker.isRunning():
+                        self._lookup_ids(ids, warehouse, lambda mapping: self._save_watchlist(warehouse, mapping))
+                    elif ids:
+                        self.store.set_watchlist(warehouse, {ops_id: None for ops_id in ids})
+                    else:
+                        self.store.clear_watchlist(warehouse)
+                else:
+                    self.store.clear_watchlist(warehouse)
+            else:
+                self.store.clear_watchlist(warehouse)
+            self.refresh_hourly()
+
+    def _version_notice(self, message: str) -> None:
+        if message:
+            self.status.setText(message)
+
+    @staticmethod
+    def _qty(value: float) -> str:
+        return str(int(value)) if float(value).is_integer() else f"{value:g}"
+
+    @staticmethod
+    def _rate(value: float | None) -> str:
+        return "—" if value is None else f"{value:,.1f}"
+
+    @staticmethod
+    def _duration(seconds: int) -> str:
+        if seconds <= 0:
+            return "—"
+        minutes = seconds // 60
+        return f"{minutes // 60}h {minutes % 60}m" if minutes >= 60 else f"{minutes}m"
+
+    @staticmethod
+    def _put(table: QTableWidget, row: int, column: int, text: str, center: bool = False, accent: bool = False) -> None:
+        item = QTableWidgetItem(text)
+        if center:
+            item.setTextAlignment(Qt.AlignCenter)
+        if accent:
+            item.setForeground(QColor("#FFAF54"))
+        table.setItem(row, column, item)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+            self.worker.wait(5000)
+        event.accept()
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setOrganizationName("TBS")
+    window = MainWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
