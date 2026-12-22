@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "TBSProductivity"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.1"
 REPO = "tinhdo-maker/TBS-Productivity"
 WMS_URL = "https://wms.ssc.shopee.vn"
 WMS_API = f"{WMS_URL}/api/v2/apps"
@@ -604,12 +604,12 @@ class WatchlistDialog(QDialog):
         self.setWindowTitle("Ops trả reverse")
         self.resize(430, 370)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Nhập Ops ID, mỗi dòng một người. Có thể dán nhiều ID cùng lúc."))
+        layout.addWidget(QLabel("Nhập Ops ID hoặc email, mỗi dòng một người. Có thể dán nhiều người cùng lúc."))
         self.ids = QPlainTextEdit()
-        self.ids.setPlaceholderText("959784\n959785")
+        self.ids.setPlaceholderText("959784\nputter.name@wms-vn-bpo.com")
         self.ids.setPlainText("\n".join(ops_id for ops_id, _ in existing))
         layout.addWidget(self.ids)
-        note = QLabel("Khi lưu, app sẽ tra email trong kho đang chọn. Bấm Hủy ở nhắc giờ sẽ xóa list cũ và hiện tất cả operator.")
+        note = QLabel("Ops ID sẽ được tra thành email theo kho đang chọn; email nhập trực tiếp dùng luôn. Bấm Hủy ở nhắc giờ sẽ xóa list cũ và hiện tất cả operator.")
         note.setWordWrap(True)
         layout.addWidget(note)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
@@ -893,7 +893,13 @@ class MainWindow(QMainWindow):
             self.watch_hint.setText(f"Đang lọc {len(email_filter or ())} Putter theo Ops ID")
         else:
             self.watch_hint.setText("Mặc định: tất cả operator")
-        by_operator = {m.operator_email: {m.hour_start.hour: m for m in metrics} for m in metrics if m.hour_start.hour in visible_hours}
+        # Build an independent hour map for each operator. A nested comprehension
+        # over all metrics here would copy the same last operator's hour values
+        # into every row of the table.
+        by_operator: dict[str, dict[int, HourMetric]] = defaultdict(dict)
+        for metric in metrics:
+            if metric.hour_start.hour in visible_hours:
+                by_operator[metric.operator_email][metric.hour_start.hour] = metric
         operators = sorted(by_operator, key=lambda op: (-sum(m.actual_qty for m in by_operator[op].values()), op.casefold()))
         self.hour_table.setColumnCount(1 + len(visible_hours))
         self.hour_table.setHorizontalHeaderLabels(["Putter"] + [f"{hour:02d}:00" for hour in visible_hours])
@@ -1015,16 +1021,29 @@ class MainWindow(QMainWindow):
                 self.store.clear_watchlist(warehouse)
                 self.refresh_hourly()
                 return
+            if all("@" in value for value in ids):
+                self._save_watchlist(warehouse, {value: value.casefold() for value in ids})
+                return
             self.status.setText("Đang tra Ops ID...")
             self._lookup_ids(ids, warehouse, lambda mapping: self._save_watchlist(warehouse, mapping))
 
     def _lookup_ids(self, ops_ids: list[str], warehouse: str, callback: Callable[[dict], None]) -> None:
+        direct = {ops_id: ops_id.casefold() for ops_id in ops_ids if "@" in ops_id}
+        need_lookup = [ops_id for ops_id in ops_ids if "@" not in ops_id]
+        if not need_lookup:
+            callback(direct)
+            return
         if not self.worker or not self.worker.isRunning():
             QMessageBox.information(self, "WMS chưa kết nối", "Bấm Đăng nhập WMS, đăng nhập/chọn kho rồi thử lại.")
             return
         request_id = str(uuid.uuid4())
-        self.pending[request_id] = lambda result: callback(result.get("result", {})) if result.get("ok") else self._show_worker_error(result)
-        self.worker.submit(request_id, "lookup_ops", {"warehouse": warehouse, "ops_ids": ops_ids})
+        def complete(result: dict) -> None:
+            if not result.get("ok"):
+                self._show_worker_error(result)
+                return
+            callback({**direct, **result.get("result", {})})
+        self.pending[request_id] = complete
+        self.worker.submit(request_id, "lookup_ops", {"warehouse": warehouse, "ops_ids": need_lookup})
 
     def _save_watchlist(self, warehouse: str, mapping: dict[str, str | None]) -> None:
         self.store.set_watchlist(warehouse, mapping)
@@ -1198,7 +1217,7 @@ class MainWindow(QMainWindow):
                     if ids and self.worker and self.worker.isRunning():
                         self._lookup_ids(ids, warehouse, lambda mapping: self._save_watchlist(warehouse, mapping))
                     elif ids:
-                        self.store.set_watchlist(warehouse, {ops_id: None for ops_id in ids})
+                        self.store.set_watchlist(warehouse, {ops_id: ops_id.casefold() if "@" in ops_id else None for ops_id in ids})
                     else:
                         self.store.clear_watchlist(warehouse)
                 else:

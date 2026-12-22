@@ -15,6 +15,7 @@ App desktop theo dõi productivity của Putter trong Trouble Shoot. Giao diện
 - Tra cứu một hoặc nhiều Ops ID/email theo ngày hoặc khoảng giờ trong một bảng cuộn; mỗi Putter có dòng tổng và các dòng theo giờ.
 - Bấm một lần vào email Putter để copy.
 - Nút **Ops trả reverse**, nhắc lúc 07:00, 13:00, 22:00. Bỏ qua nhắc sẽ xóa list cũ và trở về toàn bộ operator.
+- Danh sách giám sát nhận Ops ID hoặc email; Ops ID được tra trong WMS theo kho đã chọn.
 - Kiểm tra GitHub Releases khi khởi động và báo khi có tag mới hơn.
 - Có nút Import Excel để xem dữ liệu lịch sử đã tải trước đó.
 
@@ -41,7 +42,7 @@ Chọn **Đăng nhập WMS**, đăng nhập/chọn kho trong cửa sổ Chrome r
 
 1. Giải nén gói source rồi upload các file vào repo `tinhdo-maker/TBS-Productivity`.
 2. Push lên `main` để GitHub Actions build thử và lưu `.exe` trong **Actions → Artifacts**.
-3. Khi muốn phát hành, tạo tag dạng `v0.2.0` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
+3. Khi muốn phát hành, tạo tag dạng `v0.2.1` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
 4. Khi cập nhật `APP_VERSION` trong `app.py`, tạo tag release cùng số version đó để thông báo cập nhật khớp.
 
 ## Cần xác nhận khi thử với WMS
