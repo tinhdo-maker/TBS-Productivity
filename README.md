@@ -13,7 +13,7 @@ App desktop theo dõi productivity của Putter trong Trouble Shoot. Giao diện
 - Ghép `Last Operator` với `Actual Qty`; giờ thao tác lấy từ `Last Operate Time`.
 - Tính Items/giờ theo khoảng thời gian đo được. Task kéo qua ranh giới giờ được chia theo phần giao nhau với từng giờ; ví dụ 02:50–03:05 tính 10 phút ở 02:00 và 5 phút ở 03:00.
 - Hiện `—` nếu không có khoảng thời gian đo được (ví dụ chỉ có một mốc thời gian).
-- Tra cứu một hoặc nhiều Ops ID/email theo ngày hoặc khoảng giờ; chế độ khoảng giờ chọn ngày và giờ riêng bằng dropdown, giờ cuối được tính trọn vẹn.
+- Tra cứu một hoặc nhiều Ops ID/email theo khoảng ngày giờ; chọn ngày và giờ riêng bằng dropdown, giờ cuối được tính trọn vẹn.
 - Bảng tra cứu có bộ lọc `Trung bình` hoặc `Từng giờ`, hiển thị lần lượt số tổng giai đoạn hoặc từng khung giờ.
 - Cột thời gian làm việc trong bảng tra cứu dùng nhãn `Working Hour`.
 - Có thể bấm email Putter để copy.
@@ -45,7 +45,7 @@ Chọn **Đăng nhập WMS**, đăng nhập/chọn kho trong cửa sổ Chrome r
 
 1. Giải nén gói source rồi upload các file vào repo `tinhdo-maker/TBS-Productivity`.
 2. Push lên `main` để GitHub Actions build thử và lưu `.exe` trong **Actions → Artifacts**.
-3. Khi muốn phát hành, tạo tag dạng `v0.2.3` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
+3. Khi muốn phát hành, tạo tag dạng `v0.2.4` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
 4. Khi cập nhật `APP_VERSION` trong `app.py`, tạo tag release cùng số version đó để thông báo cập nhật khớp.
 
 ## Cần xác nhận khi thử với WMS

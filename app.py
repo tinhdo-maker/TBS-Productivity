@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "TBSProductivity"
-APP_VERSION = "0.2.3"
+APP_VERSION = "0.2.4"
 REPO = "tinhdo-maker/TBS-Productivity"
 WMS_URL = "https://wms.ssc.shopee.vn"
 WMS_API = f"{WMS_URL}/api/v2/apps"
@@ -788,11 +788,6 @@ class MainWindow(QMainWindow):
     def _build_search_tab(self) -> None:
         layout = QVBoxLayout(self.search_tab)
         controls = QHBoxLayout()
-        controls.addWidget(QLabel("Chế độ"))
-        self.search_mode = QComboBox()
-        self.search_mode.addItems(["Ngày", "Khoảng giờ"])
-        self.search_mode.currentTextChanged.connect(self._search_mode_changed)
-        controls.addWidget(self.search_mode)
         controls.addWidget(QLabel("Từ"))
         self.search_start = QDateEdit(QDate.currentDate().addDays(-1))
         self.search_start.setCalendarPopup(True)
@@ -803,7 +798,7 @@ class MainWindow(QMainWindow):
         self.search_start_hour.addItems([f"{hour:02d}:00" for hour in range(24)])
         self.search_start_hour.setCurrentIndex(QDateTime.currentDateTime().time().hour())
         self.search_start_hour.setFixedWidth(78)
-        self.search_start_hour.setToolTip("Giờ bắt đầu; chỉ dùng ở chế độ Khoảng giờ")
+        self.search_start_hour.setToolTip("Giờ bắt đầu")
         controls.addWidget(self.search_start_hour)
         controls.addWidget(QLabel("Đến"))
         self.search_end = QDateEdit(QDate.currentDate())
@@ -854,7 +849,6 @@ class MainWindow(QMainWindow):
         self.results_table.setMaximumHeight(255)
         self.results_table.cellClicked.connect(self._copy_email_from_cell)
         layout.addWidget(self.results_table, 1)
-        self._search_mode_changed(self.search_mode.currentText())
 
     @staticmethod
     def _stylesheet() -> str:
@@ -885,11 +879,6 @@ class MainWindow(QMainWindow):
     def _tab_changed(self, index: int) -> None:
         self.nav_hour.setChecked(index == 0)
         self.nav_search.setChecked(index == 1)
-
-    def _search_mode_changed(self, mode: str) -> None:
-        is_day = mode == "Ngày"
-        self.search_start_hour.setEnabled(not is_day)
-        self.search_end_hour.setEnabled(not is_day)
 
     def selected_warehouse(self) -> str:
         return self.warehouse.currentText().strip().upper()
@@ -986,12 +975,6 @@ class MainWindow(QMainWindow):
             self._finish_search(warehouse, start, end, mapping)
 
     def _search_bounds(self) -> tuple[datetime, datetime]:
-        if self.search_mode.currentText() == "Ngày":
-            start_day = self.search_start.date().toPython()
-            end_day = self.search_end.date().toPython()
-            if end_day < start_day:
-                return datetime.combine(start_day, dt_time.min), datetime.combine(start_day, dt_time.min)
-            return datetime.combine(start_day, dt_time.min), datetime.combine(end_day + timedelta(days=1), dt_time.min)
         start = datetime.combine(self.search_start.date().toPython(), dt_time(hour=self.search_start_hour.currentIndex()))
         end = datetime.combine(self.search_end.date().toPython(), dt_time(hour=self.search_end_hour.currentIndex())) + timedelta(hours=1)
         return start, end
