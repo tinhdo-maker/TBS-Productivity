@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "TBSProductivity"
-APP_VERSION = "0.2.4"
+APP_VERSION = "0.2.5"
 REPO = "tinhdo-maker/TBS-Productivity"
 WMS_URL = "https://wms.ssc.shopee.vn"
 WMS_API = f"{WMS_URL}/api/v2/apps"
@@ -871,9 +871,9 @@ class MainWindow(QMainWindow):
         QTabWidget::pane { border:1px solid #2A3B57; border-radius:6px; }
         QTabBar::tab { background:#14213A; color:#AFC0D9; padding:9px 14px; margin-right:3px; }
         QTabBar::tab:selected { color:#FFFFFF; background:#1D3761; border-bottom:2px solid #F49A32; }
-        QTableWidget { background:#111B30; alternate-background-color:#15213A; gridline-color:#293A56; border:1px solid #293A56; }
+        QTableWidget { background:#111B30; color:#E7EDF8; alternate-background-color:#15213A; gridline-color:#293A56; border:1px solid #293A56; }
         QHeaderView::section { background:#1A2A47; color:#E0E7F2; border:0; border-right:1px solid #2B3B57; border-bottom:1px solid #2B3B57; padding:8px 5px; font-weight:600; }
-        QTableWidget::item { padding:5px; }
+        QTableWidget::item { color:#E7EDF8; padding:5px; }
         """
 
     def _tab_changed(self, index: int) -> None:
@@ -1020,6 +1020,7 @@ class MainWindow(QMainWindow):
         self.results_table.setRowCount(len(output_rows))
         for row_index, (operator, period, items, seconds, rate, is_total) in enumerate(output_rows):
             name_item = QTableWidgetItem(operator)
+            name_item.setForeground(QColor("#E7EDF8"))
             if is_total:
                 name_item.setForeground(QColor("#F6A344"))
                 name_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
@@ -1280,6 +1281,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _put(table: QTableWidget, row: int, column: int, text: str, center: bool = False, accent: bool = False) -> None:
         item = QTableWidgetItem(text)
+        item.setForeground(QColor("#E7EDF8"))
         if center:
             item.setTextAlignment(Qt.AlignCenter)
         if accent:
