@@ -21,6 +21,7 @@ from openpyxl import load_workbook
 from PySide6.QtCore import QDate, QDateTime, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QComboBox,
     QDateEdit,
@@ -44,7 +45,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "TBSProductivity"
-APP_VERSION = "0.2.5"
+APP_VERSION = "0.2.6"
 REPO = "tinhdo-maker/TBS-Productivity"
 WMS_URL = "https://wms.ssc.shopee.vn"
 WMS_API = f"{WMS_URL}/api/v2/apps"
@@ -775,6 +776,7 @@ class MainWindow(QMainWindow):
         caption.setWordWrap(True)
         layout.addWidget(caption)
         self.hour_table = QTableWidget()
+        self.hour_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.hour_table.setColumnCount(25)
         self.hour_table.setHorizontalHeaderLabels(["Putter"] + [f"{hour:02d}:00" for hour in range(23, -1, -1)])
         self.hour_table.verticalHeader().setVisible(False)
@@ -839,6 +841,7 @@ class MainWindow(QMainWindow):
         view_controls.addStretch(1)
         layout.addLayout(view_controls)
         self.results_table = QTableWidget()
+        self.results_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.results_table.setColumnCount(5)
         self.results_table.setHorizontalHeaderLabels(["Putter", "Phạm vi", "Items", "Working Hour", "Productivity (Items/giờ)"])
         self.results_table.verticalHeader().setVisible(False)
