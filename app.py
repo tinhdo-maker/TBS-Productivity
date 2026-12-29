@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "TBSProductivity"
-APP_VERSION = "0.2.6"
+APP_VERSION = "0.2.7"
 REPO = "tinhdo-maker/TBS-Productivity"
 WMS_URL = "https://wms.ssc.shopee.vn"
 WMS_API = f"{WMS_URL}/api/v2/apps"
@@ -449,6 +449,8 @@ class WmsWorker(QThread):
                         try:
                             if kind == "export_hour":
                                 result = self._export_hour(context, payload)
+                            elif kind == "export_range":
+                                result = self._export_range(context, payload)
                             elif kind == "lookup_ops":
                                 result = self._lookup_ops(context, payload)
                             else:
@@ -477,15 +479,28 @@ class WmsWorker(QThread):
 
     def _export_hour(self, context, payload: dict) -> dict:
         warehouse = str(payload["warehouse"]).strip()
-        active_warehouse = next((c["value"] for c in context.cookies(WMS_URL) if c["name"] == "wms_setting_whs_v2"), "")
-        if active_warehouse and active_warehouse.casefold() != warehouse.casefold():
-            raise RuntimeError(f"Kho trong app là {warehouse}, nhưng WMS đang chọn {active_warehouse}. Hãy chọn cùng một kho trong Chrome.")
         hour = datetime.fromisoformat(payload["hour_start"]).replace(tzinfo=None)
         report_start = datetime.combine(hour.date(), dt_time.min).replace(tzinfo=HCMC)
         report_end = (hour + timedelta(hours=1)).replace(tzinfo=HCMC)
-        # Report Center's date filter is Create Time. Search from midnight so
-        # tasks created earlier today can still contribute their later
-        # Last Operate Time rows to the requested hour.
+        # Keep the hourly sync aligned with the current Create Time export rule.
+        return self._export_report_range(context, warehouse, report_start, report_end)
+
+    def _export_range(self, context, payload: dict) -> dict:
+        warehouse = str(payload["warehouse"]).strip()
+        start = datetime.fromisoformat(payload["start"]).replace(tzinfo=None)
+        end = datetime.fromisoformat(payload["end"]).replace(tzinfo=None)
+        if end <= start:
+            raise ValueError("Thời điểm Đến cần sau thời điểm Từ.")
+        report_start = datetime.combine(start.date(), dt_time.min).replace(tzinfo=HCMC)
+        report_end = end.replace(tzinfo=HCMC)
+        return self._export_report_range(context, warehouse, report_start, report_end)
+
+    def _export_report_range(self, context, warehouse: str, report_start: datetime, report_end: datetime) -> dict:
+        active_warehouse = next((c["value"] for c in context.cookies(WMS_URL) if c["name"] == "wms_setting_whs_v2"), "")
+        if active_warehouse and active_warehouse.casefold() != warehouse.casefold():
+            raise RuntimeError(f"Kho trong app là {warehouse}, nhưng WMS đang chọn {active_warehouse}. Hãy chọn cùng một kho trong Chrome.")
+        # Report Center filters on Create Time; query from midnight on the first
+        # selected date so tasks created earlier that day remain available.
         date_from, date_to = int(report_start.timestamp()), int(report_end.timestamp())
         extra_data = {
             "timeRange": 1,
@@ -653,6 +668,7 @@ class MainWindow(QMainWindow):
         self.worker: WmsWorker | None = None
         self.pending: dict[str, Callable[[dict], None]] = {}
         self.fetching = False
+        self.search_fetching = False
         self.search_metrics: list[HourMetric] = []
         self.setWindowTitle("Putter Trouble Shoot Productivity")
         self.resize(1460, 850)
@@ -961,6 +977,8 @@ class MainWindow(QMainWindow):
         self.hour_table.resizeRowsToContents()
 
     def run_search(self) -> None:
+        if self.search_fetching:
+            return
         warehouse = self.selected_warehouse()
         if not warehouse:
             QMessageBox.information(self, "Chọn kho", "Chọn kho WMS trước khi tra cứu.")
@@ -972,10 +990,96 @@ class MainWindow(QMainWindow):
         raw_ids = [part.strip() for part in self.search_ids.text().split(",") if part.strip()]
         if raw_ids and any("@" not in value for value in raw_ids):
             self.search_summary.setText("Đang tra Ops ID thành email trong WMS...")
-            self._lookup_ids(raw_ids, warehouse, lambda mapping: self._finish_search(warehouse, start, end, mapping))
+            self._lookup_ids(raw_ids, warehouse, lambda mapping: self._search_with_missing_data(warehouse, start, end, mapping))
         else:
             mapping = {value: value.casefold() for value in raw_ids}
+            self._search_with_missing_data(warehouse, start, end, mapping)
+
+    def _search_with_missing_data(self, warehouse: str, start: datetime, end: datetime, mapping: dict[str, str | None]) -> None:
+        if self.search_fetching:
+            return
+        missing_hours: list[datetime] = []
+        hour = start
+        while hour < end:
+            if not self.store.has_hour(warehouse, hour):
+                missing_hours.append(hour)
+            hour += timedelta(hours=1)
+        if not missing_hours:
             self._finish_search(warehouse, start, end, mapping)
+            return
+        if not self.worker or not self.worker.isRunning():
+            QMessageBox.information(
+                self,
+                "WMS chưa kết nối",
+                f"Khoảng tìm có {len(missing_hours)} khung giờ chưa tải. Bấm Đăng nhập WMS rồi Search lại để kéo raw.",
+            )
+            return
+        self._request_search_export(warehouse, start, end, mapping, missing_hours)
+
+    def _request_search_export(
+        self,
+        warehouse: str,
+        start: datetime,
+        end: datetime,
+        mapping: dict[str, str | None],
+        missing_hours: list[datetime],
+    ) -> None:
+        self.search_fetching = True
+        self.search_button.setEnabled(False)
+        self.search_button.setText("Đang tải raw…")
+        self.search_summary.setText(f"Đang kéo raw từ WMS cho {len(missing_hours)} khung giờ chưa có dữ liệu...")
+        self.status.setText(f"Đang tải raw {start:%d/%m %H}:00–{end:%d/%m %H}:00 từ WMS để tra cứu…")
+        request_id = str(uuid.uuid4())
+        self.pending[request_id] = lambda result: self._search_export_done(
+            result, warehouse, start, end, mapping, missing_hours
+        )
+        self.worker.submit(
+            request_id,
+            "export_range",
+            {
+                "warehouse": warehouse,
+                "start": start.isoformat(timespec="seconds"),
+                "end": end.isoformat(timespec="seconds"),
+            },
+        )
+
+    def _search_export_done(
+        self,
+        result: dict,
+        warehouse: str,
+        start: datetime,
+        end: datetime,
+        mapping: dict[str, str | None],
+        missing_hours: list[datetime],
+    ) -> None:
+        self.search_fetching = False
+        self.search_button.setEnabled(True)
+        self.search_button.setText("Search")
+        if not result.get("ok"):
+            self.search_summary.setText("Không tải được raw từ WMS; chưa cập nhật kết quả tra cứu.")
+            self._show_worker_error(result)
+            return
+        try:
+            rows = parse_report(io.BytesIO(result["result"]["xlsx"]))
+            missing_hour_keys = {_hour_start(hour) for hour in missing_hours}
+            matching = [
+                row for row in rows
+                if row.warehouse.casefold() == warehouse.casefold()
+                and start <= row.operated_at < end
+                and _hour_start(row.operated_at) in missing_hour_keys
+            ]
+            self.store.replace_report_rows(
+                matching,
+                [(warehouse, hour) for hour in missing_hours],
+                task_id=str(result["result"].get("task_id", "")),
+            )
+            self.refresh_hourly()
+            self.status.setText(f"Đã tải raw cho {len(missing_hours)} khung giờ chưa có · {len(matching)} dòng")
+            self._finish_search(warehouse, start, end, mapping)
+        except Exception as exc:
+            self.search_summary.setText("Không đọc được raw vừa tải; chưa cập nhật kết quả tra cứu.")
+            self.status.setText("Không đọc được raw vừa tải")
+            QMessageBox.critical(self, "Không đọc được report", str(exc))
 
     def _search_bounds(self) -> tuple[datetime, datetime]:
         start = datetime.combine(self.search_start.date().toPython(), dt_time(hour=self.search_start_hour.currentIndex()))
