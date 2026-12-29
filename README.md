@@ -46,7 +46,7 @@ Chọn **Đăng nhập WMS**, đăng nhập/chọn kho trong cửa sổ Chrome r
 
 1. Giải nén gói source rồi upload các file vào repo `tinhdo-maker/TBS-Productivity`.
 2. Push lên `main` để GitHub Actions build thử và lưu `.exe` trong **Actions → Artifacts**.
-3. Khi muốn phát hành, tạo tag dạng `v0.2.7` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
+3. Khi muốn phát hành, tạo tag dạng `v0.2.8` hoặc version mới hơn và push tag. Workflow sẽ build `.exe` và đính kèm vào GitHub Release.
 4. Khi cập nhật `APP_VERSION` trong `app.py`, tạo tag release cùng số version đó để thông báo cập nhật khớp.
 
 ## Cần xác nhận khi thử với WMS

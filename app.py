@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "TBSProductivity"
-APP_VERSION = "0.2.7"
+APP_VERSION = "0.2.8"
 REPO = "tinhdo-maker/TBS-Productivity"
 WMS_URL = "https://wms.ssc.shopee.vn"
 WMS_API = f"{WMS_URL}/api/v2/apps"
@@ -873,6 +873,7 @@ class MainWindow(QMainWindow):
     def _stylesheet() -> str:
         return """
         QWidget#root { background:#0D1426; color:#E7EDF8; font: 12px 'Segoe UI'; }
+        QLabel { color:#E7EDF8; }
         QWidget#sidebar { background:#081022; border-right:1px solid #263653; }
         QLabel#brand { color:#F7F9FD; font-size:19px; font-weight:700; }
         QLabel#title { color:#F7F9FD; font-size:22px; font-weight:700; }
