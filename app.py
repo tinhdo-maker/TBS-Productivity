@@ -19,7 +19,7 @@ from typing import Callable, Iterable
 
 from openpyxl import load_workbook
 from PySide6.QtCore import QDate, QDateTime, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon
+from PySide6.QtGui import QColor, QFont, QIcon, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "TBSProductivity"
-APP_VERSION = "0.2.8"
+APP_VERSION = "0.2.9"
 REPO = "tinhdo-maker/TBS-Productivity"
 WMS_URL = "https://wms.ssc.shopee.vn"
 WMS_API = f"{WMS_URL}/api/v2/apps"
@@ -872,8 +872,9 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _stylesheet() -> str:
         return """
-        QWidget#root { background:#0D1426; color:#E7EDF8; font: 12px 'Segoe UI'; }
-        QLabel { color:#E7EDF8; }
+        QWidget { color:#E7EDF8; font:12px 'Segoe UI'; }
+        QWidget#root { background:#0D1426; }
+        QLabel { color:#E7EDF8; background:transparent; }
         QWidget#sidebar { background:#081022; border-right:1px solid #263653; }
         QLabel#brand { color:#F7F9FD; font-size:19px; font-weight:700; }
         QLabel#title { color:#F7F9FD; font-size:22px; font-weight:700; }
@@ -883,18 +884,51 @@ class MainWindow(QMainWindow):
         QLabel#card { background:#121D34; border:1px solid #293C5A; border-radius:8px; padding:10px; color:#C2CDE0; }
         QPushButton { background:#192743; color:#E9EFF9; border:1px solid #2A3D5A; border-radius:6px; padding:8px 12px; }
         QPushButton:hover { border-color:#F49A32; }
+        QPushButton:disabled { color:#A7B3C7; background:#172238; }
         QPushButton#primary { background:#F17818; color:#FFFFFF; border:0; font-weight:700; }
         QPushButton#connected { background:#207754; color:#FFFFFF; border:0; font-weight:700; }
         QPushButton#nav { text-align:left; padding:12px; border:0; background:transparent; }
         QPushButton#nav:checked { background:#164B8E; border-radius:8px; color:#FFFFFF; }
-        QComboBox,QDateEdit,QLineEdit,QPlainTextEdit { background:#121D34; color:#E8EEF8; border:1px solid #2B3D59; border-radius:5px; padding:7px; }
+        QComboBox,QDateEdit,QLineEdit,QPlainTextEdit { background:#121D34; color:#E8EEF8; border:1px solid #2B3D59; border-radius:5px; padding:7px; selection-background-color:#164B8E; selection-color:#FFFFFF; }
+        QComboBox:disabled,QDateEdit:disabled,QLineEdit:disabled,QPlainTextEdit:disabled { color:#A7B3C7; }
+        QComboBox QAbstractItemView { background:#121D34; color:#E8EEF8; selection-background-color:#164B8E; selection-color:#FFFFFF; border:1px solid #2B3D59; }
+        QCalendarWidget QWidget { background:#121D34; color:#E8EEF8; }
+        QCalendarWidget QToolButton { background:#192743; color:#E8EEF8; border:0; padding:5px; }
+        QCalendarWidget QMenu { background:#121D34; color:#E8EEF8; }
+        QCalendarWidget QAbstractItemView { background:#111B30; color:#E7EDF8; selection-background-color:#164B8E; selection-color:#FFFFFF; }
         QTabWidget::pane { border:1px solid #2A3B57; border-radius:6px; }
         QTabBar::tab { background:#14213A; color:#AFC0D9; padding:9px 14px; margin-right:3px; }
         QTabBar::tab:selected { color:#FFFFFF; background:#1D3761; border-bottom:2px solid #F49A32; }
-        QTableWidget { background:#111B30; color:#E7EDF8; alternate-background-color:#15213A; gridline-color:#293A56; border:1px solid #293A56; }
+        QAbstractItemView { background:#111B30; color:#E7EDF8; selection-background-color:#164B8E; selection-color:#FFFFFF; }
+        QTableWidget { background:#111B30; color:#E7EDF8; alternate-background-color:#15213A; gridline-color:#293A56; border:1px solid #293A56; selection-background-color:#164B8E; selection-color:#FFFFFF; }
         QHeaderView::section { background:#1A2A47; color:#E0E7F2; border:0; border-right:1px solid #2B3B57; border-bottom:1px solid #2B3B57; padding:8px 5px; font-weight:600; }
         QTableWidget::item { color:#E7EDF8; padding:5px; }
+        QTableWidget::item:selected { background:#164B8E; color:#FFFFFF; }
+        QMenu { background:#121D34; color:#E8EEF8; border:1px solid #2B3D59; }
+        QMenu::item:selected { background:#164B8E; color:#FFFFFF; }
+        QToolTip { background:#192743; color:#FFFFFF; border:1px solid #405575; padding:4px; }
+        QDialog,QMessageBox { background:#0D1426; color:#E7EDF8; }
         """
+
+    @staticmethod
+    def _configure_palette(app: QApplication) -> None:
+        palette = QPalette()
+        palette.setColor(QPalette.ColorRole.Window, QColor("#0D1426"))
+        palette.setColor(QPalette.ColorRole.WindowText, QColor("#E7EDF8"))
+        palette.setColor(QPalette.ColorRole.Base, QColor("#111B30"))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#15213A"))
+        palette.setColor(QPalette.ColorRole.Text, QColor("#E7EDF8"))
+        palette.setColor(QPalette.ColorRole.Button, QColor("#192743"))
+        palette.setColor(QPalette.ColorRole.ButtonText, QColor("#E9EFF9"))
+        palette.setColor(QPalette.ColorRole.BrightText, QColor("#FFFFFF"))
+        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#192743"))
+        palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#FFFFFF"))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor("#164B8E"))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor("#A7B3C7"))
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#A7B3C7"))
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#A7B3C7"))
+        app.setPalette(palette)
 
     def _tab_changed(self, index: int) -> None:
         self.nav_hour.setChecked(index == 0)
@@ -1405,6 +1439,9 @@ class MainWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    MainWindow._configure_palette(app)
+    app.setStyleSheet(MainWindow._stylesheet())
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("TBS")
     window = MainWindow()
